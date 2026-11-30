@@ -37,6 +37,7 @@ from hamic.downstream.metrics import (
     qa_scores,
     token_accuracy,
     token_weighted_f1,
+    vlsp_ner_scores,
 )
 from hamic.downstream.tasks import TaskData
 from hamic.downstream.vlsp import POLARITIES
@@ -63,6 +64,9 @@ class FinetuneConfig:
     qa_max_answer_tokens: int = 64
     device: str = "cuda"
     precision: str = "auto"  # "auto", "bf16", "fp16" or "fp32"
+    # Learning rate of task heads trained from scratch on top of the encoder (the biaffine
+    # parser); stock classification layers use the task learning rate.
+    head_lr: float = 1e-3
 
 
 @dataclass
@@ -192,6 +196,24 @@ def _encode_tokens(
     return features
 
 
+def _encode_nested(
+    rows: Sequence[dict[str, Any]], tokenizer: Any, labels: list[str], max_length: int
+) -> list[dict[str, Any]]:
+    """Like :func:`_encode_tokens`, one tag per nesting level at every first sub-token."""
+    index = {label: i for i, label in enumerate(labels)}
+    features = []
+    for row in rows:
+        ids, first_token = _first_subtokens(row["tokens"], tokenizer, max_length)
+        levels = len(row["layers"])
+        layer_labels = [[IGNORE] * levels for _ in ids]
+        for word, position in first_token.items():
+            layer_labels[position] = [index.get(layer[word], IGNORE) for layer in row["layers"]]
+        features.append(
+            {"input_ids": ids, "layer_labels": layer_labels, "first_token": first_token}
+        )
+    return features
+
+
 def _encode_parse(
     rows: Sequence[dict[str, Any]], tokenizer: Any, relations: list[str], max_length: int
 ) -> list[dict[str, Any]]:
@@ -310,6 +332,12 @@ def _batches(
                 batch[key] = values
         if "labels" in chunk[0] and "labels" not in batch:
             batch["labels"] = torch.tensor([f["labels"] for f in chunk])
+        if "layer_labels" in chunk[0]:  # (sub-tokens, levels) per row
+            levels = len(chunk[0]["layer_labels"][0])
+            values = torch.full((len(chunk), length, levels), IGNORE, dtype=torch.long)
+            for row, f in enumerate(chunk):
+                values[row, : len(f["layer_labels"])] = torch.tensor(f["layer_labels"])
+            batch["layer_labels"] = values
         if "aspect_labels" in chunk[0]:
             batch["aspect_labels"] = torch.tensor([f["aspect_labels"] for f in chunk])
         for key in ("start_positions", "end_positions"):
@@ -365,20 +393,27 @@ def _train(
     steps_per_epoch = math.ceil(len(train) / cfg.batch_size)
     total = steps_per_epoch * cfg.max_epochs
     warmup = max(1, round(total * cfg.warmup_ratio))
+    new = {id(p) for p in model.new_parameters()} if hasattr(model, "new_parameters") else set()
     decay: list[Any] = []
     no_decay: list[Any] = []
+    head: list[Any] = []
     for name, parameter in model.named_parameters():
-        (no_decay if parameter.ndim < 2 or "norm" in name else decay).append(parameter)
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": decay, "weight_decay": cfg.weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
-        ],
-        lr=lr,
-    )
+        if id(parameter) in new:
+            head.append(parameter)
+        else:
+            (no_decay if parameter.ndim < 2 or "norm" in name else decay).append(parameter)
+    groups = [
+        {"params": decay, "weight_decay": cfg.weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+    if head:
+        groups.append({"params": head, "weight_decay": 0.0, "lr": cfg.head_lr})
+    optimizer = torch.optim.AdamW(groups, lr=lr)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
-        lambda s: (s + 1) / warmup if s < warmup else max(0.0, (total - s) / (total - warmup)),
+        lambda s: (
+            (s + 1) / warmup if s < warmup else max(0.0, (total - s) / max(1, total - warmup))
+        ),
     )
     dtype = autocast_dtype(device, cfg.precision)
     # float16 needs loss scaling; the scaler is a no-op otherwise.
@@ -467,22 +502,80 @@ def _predict_parse(
     pad: int,
     cfg: FinetuneConfig,
 ) -> list[list[tuple[int, str]]]:
-    """``(head, relation)`` per word, heads numbered from 1 (0: root); truncated words absent."""
+    """``(head, relation)`` per word, heads numbered from 1 (0: root); truncated words absent.
+
+    Heads form a tree with one root word (maximum spanning tree over the arc scores).
+    """
+    from hamic.downstream.heads import mst_heads
+
     rows: list[list[tuple[int, str]]] = []
     for batch, out in _forward(model, feats, pad, cfg):
-        heads = out.arc_logits.argmax(-1).cpu()
-        rels = out.rel_logits.argmax(-1).cpu()
+        arcs = torch.log_softmax(out.arc_logits.float(), dim=-1).cpu().numpy()
+        head_positions = torch.zeros(out.arc_logits.shape[:2], dtype=torch.long)
+        trees = []
         for row, index in enumerate(batch["index"].tolist()):
             first = feats[index]["first_token"]
-            word_of = {position: word for word, position in first.items()}
             words = max(first) + 1 if first else 0
-            parsed = []
-            for w in range(words):
-                head_position = int(heads[row, first[w]])
-                head = 0 if head_position == 0 else word_of.get(head_position, -1) + 1
-                parsed.append((head, relations[int(rels[row, first[w]])]))
-            rows.append(parsed)
+            positions = [0] + [first[w] for w in range(words)]
+            heads = mst_heads(arcs[row][np.ix_(positions, positions)]) if words else []
+            for w, head in enumerate(heads):
+                head_positions[row, first[w]] = positions[head]
+            trees.append((row, first, heads))
+        with torch.no_grad():
+            rels = (
+                model.relations(out.rel_dep, out.rel_head, head_positions.to(out.rel_dep.device))
+                .argmax(-1)
+                .cpu()
+            )
+        for row, first, heads in trees:
+            rows.append(
+                [(head, relations[int(rels[row, first[w]])]) for w, head in enumerate(heads)]
+            )
     return rows
+
+
+def _predict_nested(
+    model: Any,
+    feats: Sequence[dict[str, Any]],
+    rows: Sequence[dict[str, Any]],
+    labels: list[str],
+    pad: int,
+    cfg: FinetuneConfig,
+) -> list[list[tuple[int, int, str, int]]]:
+    """Entities ``(start, end, type, depth)`` per row, in characters of the row's line.
+
+    Each level is read as BIO; an entity below level 0 is kept only inside an entity kept
+    one level up.
+    """
+    from hamic.downstream.metrics import _spans
+
+    out_rows: list[list[tuple[int, int, str, int]]] = []
+    by_index: dict[int, list[tuple[int, int, str, int]]] = {}
+    for batch, out in _forward(model, feats, pad, cfg):
+        best = out.logits.argmax(-1).cpu()  # (B, L, levels)
+        for row, index in enumerate(batch["index"].tolist()):
+            first = feats[index]["first_token"]
+            offsets = rows[index]["offsets"]
+            words = len(offsets)
+            entities: list[tuple[int, int, str, int]] = []
+            parents: list[tuple[int, int]] = []
+            for level in range(best.shape[-1]):
+                tags = [
+                    labels[int(best[row, first[w], level])] if w in first else "O"
+                    for w in range(words)
+                ]
+                kept = []
+                for s, e, kind in sorted(_spans(tags)):
+                    start, end = offsets[s][0], offsets[e - 1][1]
+                    if level and not any(a <= start and end <= b for a, b in parents):
+                        continue
+                    entities.append((start, end, kind, level))
+                    kept.append((start, end))
+                parents = kept
+            by_index[index] = entities
+    for index in range(len(feats)):
+        out_rows.append(by_index[index])
+    return out_rows
 
 
 def _predict_aspects(
@@ -619,9 +712,31 @@ def run_task(
                 scores["accuracy"] = token_accuracy(predicted, gold)
             return scores
 
-    elif spec.kind == "parse":
-        from transformers import AutoModelForTokenClassification
+    elif spec.kind == "nested":
+        from hamic.downstream.heads import NestedTagger
+        from hamic.downstream.vlsp import NER_TYPES, ner_documents
 
+        enc = {
+            r: _encode_nested(rows, tokenizer, data.labels, cfg.max_length)
+            for r, rows in data.splits.items()
+        }
+        levels = len(data.splits["train"][0]["layers"])
+
+        def build() -> Any:
+            base = load_with_variants(
+                AutoModelForTokenClassification,
+                model_dir,
+                num_labels=levels * len(data.labels),
+            )
+            return NestedTagger(base, levels, len(data.labels))
+
+        def scores(model: Any, role: str) -> dict[str, float]:
+            rows = data.splits[role]
+            predicted = _predict_nested(model, enc[role], rows, data.labels, pad, cfg)
+            system, gold = ner_documents(rows, predicted)
+            return vlsp_ner_scores(system, gold, sorted(NER_TYPES))
+
+    elif spec.kind == "parse":
         from hamic.downstream.heads import BiaffineParser
 
         enc = {

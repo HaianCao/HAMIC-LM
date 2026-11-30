@@ -49,7 +49,7 @@ def test_registry_is_pinned_and_complete():
     for spec in TASKS.values():
         assert spec.source in {"hub", "vlsp"}
         assert len(spec.revision) == 40 or spec.source == "vlsp"
-        assert spec.kind in {"sequence", "pair", "token", "qa", "parse", "absa"}
+        assert spec.kind in {"sequence", "pair", "token", "qa", "parse", "nested", "absa"}
         assert "train" in spec.splits
         assert "test" in spec.splits
 

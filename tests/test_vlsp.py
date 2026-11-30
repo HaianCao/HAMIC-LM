@@ -1,7 +1,9 @@
-"""VLSP tasks: archive parsers, new metrics, parse/ABSA heads and mixed precision."""
+"""VLSP tasks: archive parsers, official scoring, parse/NER/ABSA heads, mixed precision."""
 
+import itertools
 import warnings
 
+import numpy as np
 import pytest
 import torch
 
@@ -19,7 +21,14 @@ from hamic.downstream import (
 )
 from hamic.downstream import finetune as finetune_module
 from hamic.downstream.finetune import autocast_dtype
-from hamic.downstream.metrics import _spans, absa_scores, attachment_scores, token_accuracy
+from hamic.downstream.heads import mst_heads
+from hamic.downstream.metrics import (
+    _spans,
+    absa_scores,
+    attachment_scores,
+    token_accuracy,
+    vlsp_ner_scores,
+)
 from hamic.modeling import ModelPreset
 from hamic.modeling.factory import build_model
 from tests.test_training import _config, tokenized  # noqa: F401 (pytest fixture)
@@ -42,6 +51,23 @@ def test_parse_muc_line_keeps_nesting_depth():
     assert spans == [(4, 10, "QUANTITY-AGE", 0), (4, 5, "QUANTITY-NUM", 1)]
     with pytest.raises(ValueError, match="Unclosed"):
         vlsp.parse_muc_line('<ENAMEX TYPE="PERSON">Lan')
+
+
+def test_muc_rows_keep_every_nesting_level():
+    line = (
+        'Ông <ENAMEX TYPE="ORGANIZATION">Bộ <ENAMEX TYPE="LOCATION">Hà '
+        '<ENAMEX TYPE="LOCATION-GPE">Nội</ENAMEX></ENAMEX></ENAMEX> đến.'
+    )
+    (row,) = vlsp.muc_rows(line, "doc")
+    assert row["tokens"] == ["Ông", "Bộ", "Hà", "Nội", "đến", "."]
+    org = ["B-ORGANIZATION", "I-ORGANIZATION", "I-ORGANIZATION"]
+    assert row["layers"][0] == ["O", *org, "O", "O"]
+    assert row["layers"][1][2:4] == ["B-LOCATION", "I-LOCATION"]
+    assert row["layers"][2][3] == "B-LOCATION-GPE"
+    assert row["offsets"][3] == (10, 13)
+    assert row["line_muc"] == line
+    plain, spans = vlsp.parse_muc_line(line)
+    assert vlsp.to_muc(plain, spans) == line
 
 
 def test_muc_rows_tag_outer_entities_and_split_punctuation():
@@ -98,6 +124,55 @@ def test_missing_archive_says_where_to_put_it(tmp_path):
 
 
 # -- metrics --------------------------------------------------------------------------
+
+
+def test_vlsp_ner_scores_follow_the_official_tool():
+    types = ["LOCATION", "LOCATION-GPE", "ORGANIZATION", "PERSON"]
+    gold = (
+        '<ENAMEX TYPE="PERSON">Lan</ENAMEX> ở <ENAMEX TYPE="ORGANIZATION">Bộ '
+        '<ENAMEX TYPE="LOCATION">Hà <ENAMEX TYPE="LOCATION-GPE">Nội</ENAMEX></ENAMEX>'
+        "</ENAMEX>."
+    )
+    assert vlsp_ner_scores([gold], [gold], types) == {
+        "top_f1": 100.0,
+        "nested_f1": 100.0,
+        "overall_f1": 100.0,
+    }
+    # Only the outer entities: top-level is perfect. The tool sees two outer and one
+    # inner gold entity (the middle LOCATION level holds and is held: not counted).
+    flat = '<ENAMEX TYPE="PERSON">Lan</ENAMEX> ở <ENAMEX TYPE="ORGANIZATION">Bộ Hà Nội</ENAMEX>.'
+    scores = vlsp_ner_scores([flat], [gold], types)
+    assert scores["top_f1"] == 100.0
+    assert scores["nested_f1"] == 80.0  # 2 of 3 found, nothing wrong
+    assert scores["overall_f1"] == pytest.approx(88.89, abs=0.01)  # 4 of 5 / 4 of 4
+
+
+def test_mst_heads_is_the_best_single_root_tree():
+    rng = np.random.default_rng(1)
+
+    def is_tree(heads):
+        if sum(h == 0 for h in heads) != 1:
+            return False
+        for start in range(1, len(heads) + 1):
+            seen, node = set(), start
+            while node:
+                if node in seen:
+                    return False
+                seen.add(node)
+                node = heads[node - 1]
+        return True
+
+    for _ in range(60):
+        n = int(rng.integers(1, 6))
+        scores = rng.normal(size=(n + 1, n + 1)) * 3
+
+        def total(heads, scores=scores):
+            return sum(scores[i + 1, h] for i, h in enumerate(heads))
+
+        best = max((h for h in itertools.product(range(n + 1), repeat=n) if is_tree(h)), key=total)
+        heads = mst_heads(scores)
+        assert is_tree(heads)
+        assert total(heads) == pytest.approx(total(best))
 
 
 def test_attachment_scores_follow_conll2018():
@@ -167,6 +242,50 @@ def test_parse_task_runs(model_dir, tokenized):  # noqa: F811
     assert 0 <= result.mean <= 100
 
 
+def test_parser_head_trains_with_its_own_learning_rate(model_dir, tokenized, monkeypatch):  # noqa: F811
+    seen = {}
+    real_adamw = torch.optim.AdamW
+
+    def spy(groups, lr):
+        seen["lrs"] = sorted({g.get("lr", lr) for g in groups})
+        return real_adamw(groups, lr=lr)
+
+    monkeypatch.setattr(torch.optim, "AdamW", spy)
+    rows = [{"tokens": ["Tôi", "đi"], "heads": [2, 0], "rels": ["nsubj", "root"]}] * 4
+    data = TaskData(
+        TaskSpec("toy-parse", "parse", "dp", "local", metric="las"),
+        {"train": rows, "dev": rows, "test": rows},
+        ["nsubj", "root"],
+    )
+    _run(model_dir, tokenized, data)
+    assert seen["lrs"] == [1e-3]  # task lr and head lr are both 1e-3 in _run
+    monkeypatch.setattr(torch.optim, "AdamW", spy)
+    cfg = FinetuneConfig(
+        learning_rates=(2e-5,), seeds=(1,), batch_size=4, max_length=48, max_epochs=1, device="cpu"
+    )
+    tokenizer = build_tokenizer(TokenizedCorpus(tokenized).tokenizer_file(), max_length=48)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run_task(model_dir, data, tokenizer, cfg, log=lambda _: None)
+    assert seen["lrs"] == [2e-5, 1e-3]
+
+
+def test_nested_task_runs(model_dir, tokenized):  # noqa: F811
+    line = (
+        'Ông <ENAMEX TYPE="ORGANIZATION">Bộ <ENAMEX TYPE="LOCATION">Hà '
+        '<ENAMEX TYPE="LOCATION-GPE">Nội</ENAMEX></ENAMEX></ENAMEX> đến.'
+    )
+    rows = vlsp.muc_rows(line, "d1") + vlsp.muc_rows(line.replace("Ông", "Bà"), "d2")
+    labels = sorted({t for r in rows for layer in r["layers"] for t in layer})
+    data = TaskData(
+        TaskSpec("toy-ner", "nested", "ner", "local", metric="overall_f1"),
+        {"train": rows * 4, "dev": rows, "test": rows},
+        labels,
+    )
+    result = _run(model_dir, tokenized, data)
+    assert set(result.test_by_seed[1]) == {"top_f1", "nested_f1", "overall_f1"}
+
+
 def test_absa_task_runs(model_dir, tokenized):  # noqa: F811
     rows = [
         {"text": "Phòng sạch, giá cao.", "aspects": {"ROOMS": "positive", "PRICES": "negative"}},
@@ -200,7 +319,7 @@ def test_pos_accuracy_and_fp16_loss_scaling(model_dir, tokenized, monkeypatch): 
 _SIZES = {
     "vlsp_pos": {"train": 26999, "dev": 871, "test": 2120},
     "vlsp_ner": {"test": 4130},
-    "vlsp_dp": {"test": 1121},
+    "vlsp_dp": {"test": 1123},
     "vlsp_absa_hotel": {"train": 3000, "dev": 2000, "test": 600},
     "vlsp_absa_restaurant": {"train": 2961, "dev": 1290, "test": 500},
 }
@@ -215,6 +334,11 @@ def test_real_archives(name):
     for role, size in _SIZES[name].items():
         assert len(data.splits[role]) == size
     assert set(data.splits) == {"train", "dev", "test"}
-    if spec.kind == "parse":
-        train = {" ".join(r["tokens"]) for r in data.splits["train"] + data.splits["dev"]}
-        assert not train & {" ".join(r["tokens"]) for r in data.splits["test"]}
+    if spec.kind == "parse":  # the official training set, repeats on one side of dev
+        assert len(data.splits["train"]) + len(data.splits["dev"]) == 8152
+        train = {" ".join(r["tokens"]) for r in data.splits["train"]}
+        assert not train & {" ".join(r["tokens"]) for r in data.splits["dev"]}
+    if spec.kind == "nested":  # gold through the official scorer
+        rows = data.splits["test"]
+        system, gold = vlsp.ner_documents(rows, [r["spans"] for r in rows])
+        assert vlsp_ner_scores(system, gold, sorted(vlsp.NER_TYPES))["overall_f1"] == 100.0

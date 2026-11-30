@@ -9,6 +9,7 @@
   CoNLL 2018 evaluation script used by VLSP 2020 (``las`` compares only the universal part
   of the relation, before ``:``; ``las_full`` compares the whole label).
 * Aspect-based sentiment (VLSP 2018): micro F1 over aspects and over (aspect, polarity).
+* Nested NER (VLSP 2021): the official tool's top-level, nested and overall micro F1.
 """
 
 from __future__ import annotations
@@ -27,7 +28,10 @@ __all__ = [
     "qa_scores",
     "token_accuracy",
     "token_weighted_f1",
+    "vlsp_ner_scores",
 ]
+
+Key = tuple[int, int, str, str]  # start, end, type, outer/inner
 
 
 def _f1(tp: int, fp: int, fn: int) -> float:
@@ -122,6 +126,98 @@ def absa_scores(
     return {
         "aspect_f1": round(100 * _f1(*counts["aspect"]), 2),
         "sentiment_f1": round(100 * _f1(*counts["sentiment"]), 2),
+    }
+
+
+# Patterns of the official VLSP 2021 tool (evaluate_by_NE_types.py): an entity with no
+# entity inside, and an outermost entity holding others (up to four levels).
+_LEAF = re.compile(r"<ENAMEX TYPE[^>]*>[^<]+</ENAMEX>")
+_BLOCK = re.compile(
+    r"<ENAMEX TYPE[^>]*>([^<]*<ENAMEX TYPE[^>]*>([^<]*<ENAMEX TYPE[^>]*>([^<]*"
+    r"<ENAMEX TYPE[^>]*>[^<]+</ENAMEX>[^<]*|[^<]+)</ENAMEX>[^<]*|[^<]+)</ENAMEX>[^<]*)*"
+    r"</ENAMEX>"
+)
+_ANY_TAG = re.compile(r'<ENAMEX TYPE="[A-Z|\-]*">|</ENAMEX>')
+
+
+def _plain(text: str) -> str:
+    return _ANY_TAG.sub("", text).strip(" ").replace("  ", " ")
+
+
+def _official_entities(original: str, labelled: str, types: Sequence[str]) -> dict[Key, str]:
+    """Entities of one document as the official tool finds them, keyed like it.
+
+    Outermost entities holding others are ``outer``; entities with no entity inside are
+    ``inner`` when they lie in such a block and ``outer`` otherwise. Positions come from
+    searching each entity's text in ``original`` after the previous one, as the tool does.
+    An entity that both holds and is held (a middle level) is not found, and types outside
+    ``types`` get an empty type, which no tally counts.
+    """
+    entities: dict[Key, str] = {}
+    blocks: list[tuple[int, int]] = []
+    index = 0
+    for match in _BLOCK.finditer(labelled):
+        text = _plain(match.group())
+        kind = next(
+            (t for t in reversed(types) if match.group().startswith(f'<ENAMEX TYPE="{t}">')), ""
+        )
+        begin = original.find(text, index)
+        index = begin + len(text)
+        entities[(begin, index, kind, "outer")] = text
+        blocks.append((begin, index))
+    index = 0
+    for match in _LEAF.finditer(labelled):
+        text = _plain(match.group())
+        kind = next(
+            (t for t in reversed(types) if match.group().startswith(f'<ENAMEX TYPE="{t}">')), ""
+        )
+        begin = original.find(text, index)
+        index = begin + len(text)
+        inner = any(b <= begin and e >= index for b, e in blocks)
+        entities[(begin, index, kind, "inner" if inner else "outer")] = text
+    return entities
+
+
+def vlsp_ner_scores(
+    predicted: Sequence[str], gold: Sequence[str], types: Sequence[str]
+) -> dict[str, float]:
+    """Micro F1 of the official VLSP 2021 NER tool (percentages).
+
+    Args:
+        predicted: One MUC document (``<ENAMEX TYPE="...">`` markup) per gold document,
+            over the same text.
+        gold: The gold MUC documents.
+        types: The entity types the tool scores.
+
+    ``top_f1`` counts outermost entities only, ``nested_f1`` every entity the tool finds,
+    and ``overall_f1`` adds the two tallies, as the tool's "Overall evaluation" does (so
+    outermost entities weigh twice there).
+    """
+    counted = set(types)
+    tallies = {"top": [0, 0, 0], "nested": [0, 0, 0]}  # true positives, system, gold
+    for system, reference in zip(predicted, gold, strict=True):
+        original = _plain(reference)
+        p = _official_entities(original, system, types)
+        g = _official_entities(original, reference, types)
+        for name, tally in tallies.items():
+
+            def keep(key: Key, name: str = name) -> bool:
+                return key[2] in counted and (name == "nested" or key[3] == "outer")
+
+            pk = {k for k in p if keep(k)}
+            gk = {k for k in g if keep(k)}
+            tally[0] += sum(1 for k in pk & gk if p[k] == g[k])
+            tally[1] += len(pk)
+            tally[2] += len(gk)
+
+    def f1(tp: int, n_system: int, n_gold: int) -> float:
+        return round(100 * _f1(tp, n_system - tp, n_gold - tp), 2)
+
+    top, nested = tallies["top"], tallies["nested"]
+    return {
+        "top_f1": f1(*top),
+        "nested_f1": f1(*nested),
+        "overall_f1": f1(*(a + b for a, b in zip(top, nested, strict=True))),
     }
 
 

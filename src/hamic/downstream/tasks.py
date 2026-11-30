@@ -36,7 +36,8 @@ class TaskSpec:
         name: Task id.
         kind: ``"sequence"`` (one text), ``"pair"`` (two texts), ``"token"`` (tags per
             syllable or word), ``"qa"`` (extractive QA with unanswerable questions),
-            ``"parse"`` (dependency trees) or ``"absa"`` (polarity per aspect).
+            ``"parse"`` (dependency trees), ``"nested"`` (nested entities, one BIO
+            layer per level) or ``"absa"`` (polarity per aspect).
         dataset: Hugging Face dataset id (VLSP: the archive key, see ``vlsp.ARCHIVES``).
         revision: Pinned dataset commit (VLSP: ``"local"``).
         config: Dataset configuration.
@@ -45,7 +46,8 @@ class TaskSpec:
         fields: Column names: ``text`` (and ``text_b``) for classification, ``tokens``
             for tagging, ``label``.
         metric: Headline metric: ``weighted_f1``, ``entity_f1``, ``f1`` (QA),
-            ``accuracy`` (POS), ``las`` (parsing) or ``sentiment_f1`` (ABSA).
+            ``accuracy`` (POS), ``las`` (parsing), ``overall_f1`` (nested NER) or
+            ``sentiment_f1`` (ABSA).
         licence: Licence as published (``None``: not stated).
         note: Deviations from the reference benchmark.
         parquet: Split name -> parquet file path at ``revision``, for datasets whose
@@ -183,14 +185,15 @@ TASKS: dict[str, TaskSpec] = {
         ),
         TaskSpec(
             "vlsp_ner",
-            "token",
+            "nested",
             "ner",
             "local",
             splits={"train": "train", "test": "test"},
-            metric="entity_f1",
+            metric="overall_f1",
             licence=_VLSP_LICENCE,
             source="vlsp",
-            note="VLSP-2021 NER, outermost entities only; dev is 10% of training documents.",
+            note="VLSP-2021 nested NER (three BIO layers), scored as the official tool's "
+            "overall micro F1; dev is 10% of training documents.",
         ),
         TaskSpec(
             "vlsp_dp",
@@ -201,8 +204,8 @@ TASKS: dict[str, TaskSpec] = {
             metric="las",
             licence=_VLSP_LICENCE,
             source="vlsp",
-            note="VLSP-2020 dependency parsing (biaffine head, CoNLL 2018 LAS); dev is 10% "
-            "of training sentences.",
+            note="VLSP-2020 dependency parsing, CoNLL-U track: biaffine head, one-root MST "
+            "trees, CoNLL 2018 LAS on the whole test set; dev is 10% of training sentences.",
         ),
         TaskSpec(
             "vlsp_absa_hotel",
@@ -237,7 +240,8 @@ class TaskData:
     ``sequence``/``pair`` rows: ``{"text", "text_b"?, "label": int}``; ``token`` rows:
     ``{"tokens": [str], "tags": [str]}``; ``qa`` rows: ``{"id", "context", "question",
     "answers": [{"text", "start"}]}`` (empty for unanswerable questions); ``parse`` rows:
-    ``{"tokens", "heads": [int] (0: root), "rels"}``; ``absa`` rows: ``{"text", "aspects":
+    ``{"tokens", "heads": [int] (0: root), "rels"}``; ``nested`` rows: ``{"tokens",
+    "layers": [[str]], "offsets", "spans"}``; ``absa`` rows: ``{"text", "aspects":
     {aspect: polarity}}``. ``labels`` lists tags, relations or aspects respectively.
     """
 
@@ -379,7 +383,7 @@ def task_texts(data: TaskData) -> Iterator[tuple[str, str]]:
     for role, rows in data.splits.items():
         contexts: set[str] = set()
         for row in rows:
-            if data.spec.kind in ("token", "parse"):
+            if data.spec.kind in ("token", "parse", "nested"):
                 yield role, " ".join(row["tokens"])
             elif data.spec.kind == "qa":
                 if row["context"] not in contexts:

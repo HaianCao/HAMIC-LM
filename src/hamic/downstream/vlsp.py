@@ -7,13 +7,15 @@ uploaded anywhere: put the four archives, unchanged, in one folder (default
 
 * ``VLSP2013-POS-data.zip``: POS tagging with gold word segmentation (27k/870/2.1k
   sentences, the split PhoBERT reports).
-* ``VLSP2021-NER-data.zip``: NER in MUC format (``<ENAMEX TYPE=...>``), nested. The tagger
-  is flat, so only outermost entities are labelled and scored (inner ones, about 12% of
-  the test entities, are dropped). The three "error fix" archives replace the originals
-  of the same name. No dev set is published: 10% of training documents form it.
-* ``VLSP-DP-2020.zip``: dependency parsing (10-column CoNLL-U). Train is every file in
-  ``TrainingData`` (duplicates and test sentences removed), test is ``total-gold.txt``
-  (VTB and VnExpress parts), dev is 10% of train.
+* ``VLSP2021-NER-data.zip``: nested NER in MUC format (``<ENAMEX TYPE=...>``). One BIO
+  layer per nesting level (three levels), scored with the official tool's rules (see
+  :func:`hamic.downstream.metrics.vlsp_ner_scores`). The three "error fix" archives
+  replace the originals of the same name. No dev set is published: 10% of training
+  documents form it.
+* ``VLSP-DP-2020.zip``: dependency parsing (10-column CoNLL-U). Train is every official
+  training file as published, test is ``total-gold.txt`` (906 VTB and 217 VnExpress
+  sentences, scored as the overview's "Total"), dev is 10% of train (by sentence text,
+  so repeated sentences stay on one side).
 * ``VLSP2018-SA-train-dev-test.zip``: aspect-based sentiment analysis, hotel and
   restaurant domains with their official train/dev/test files.
 """
@@ -26,20 +28,23 @@ import os
 import re
 import unicodedata
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 __all__ = [
     "ARCHIVES",
+    "NER_LEVELS",
     "NER_TYPES",
     "POLARITIES",
     "load_vlsp",
     "muc_rows",
+    "ner_documents",
     "parse_absa",
     "parse_conll",
     "parse_muc_line",
     "parse_pos",
+    "to_muc",
     "vlsp_dir",
 ]
 
@@ -68,6 +73,10 @@ NER_TYPES = frozenset(
         "QUANTITY-TEM", "SKILL", "URL",
     }
 )  # fmt: skip
+
+# Nesting levels the NER tagger predicts. The test set has 16,679 outermost entities,
+# 2,705 at level 1, 153 at level 2 and one at level 3.
+NER_LEVELS = 3
 
 # Long NER paragraphs are cut at sentence ends (outside entities) into pieces of at most
 # this many tokens, so nothing is lost to the encoder's length limit.
@@ -212,10 +221,13 @@ def _tokenize(text: str, cuts: set[int]) -> list[tuple[int, int]]:
     return tokens
 
 
-def _bio(tokens: list[tuple[int, int]], spans: list[tuple[int, int, str, int]]) -> list[str]:
+def _bio(
+    tokens: list[tuple[int, int]], spans: list[tuple[int, int, str, int]], level: int = 0
+) -> list[str]:
+    """BIO tags of the entities at nesting ``level`` (0: outermost)."""
     tags = ["O"] * len(tokens)
     for start, end, kind, depth in spans:
-        if depth or kind not in NER_TYPES:
+        if depth != level or kind not in NER_TYPES:
             continue
         inside = [i for i, (s, e) in enumerate(tokens) if s >= start and e <= end]
         for n, i in enumerate(inside):
@@ -254,20 +266,84 @@ def _pieces(tokens: list[str], tags: list[str], limit: int) -> Iterator[tuple[in
         yield piece_start, piece_end
 
 
-def muc_rows(text: str, doc: str, limit: int = NER_MAX_TOKENS) -> list[dict[str, Any]]:
-    """Token rows (``tokens``, BIO ``tags``, ``doc``) of one MUC document."""
+def muc_rows(
+    text: str, doc: str, limit: int = NER_MAX_TOKENS, levels: int = NER_LEVELS
+) -> list[dict[str, Any]]:
+    """Token rows of one MUC document.
+
+    Each row has ``tokens``, ``layers`` (BIO tags per nesting level, outermost first),
+    ``tags`` (the outermost layer), ``offsets`` (character span of every token in its
+    line), ``spans`` (every gold entity of the row, ``(start, end, type, depth)`` in line
+    characters, deeper ones included), ``doc``/``line`` (where it comes from) and
+    ``line_muc`` (the gold markup of the whole line, for official scoring).
+    """
     rows = []
-    for line in _INVISIBLE.sub("", text).split("\n"):
+    for number, line in enumerate(_INVISIBLE.sub("", text).split("\n")):
         if not line.strip():
             continue
         plain, spans = parse_muc_line(line)
         cuts = {s for s, _, _, _ in spans} | {e for _, e, _, _ in spans}
         offsets = _tokenize(plain, cuts)
         tokens = [plain[s:e] for s, e in offsets]
-        tags = _bio(offsets, spans)
-        for s, e in _pieces(tokens, tags, limit):
-            rows.append({"tokens": tokens[s:e], "tags": tags[s:e], "doc": doc})
+        layers = [_bio(offsets, spans, level) for level in range(levels)]
+        for s, e in _pieces(tokens, layers[0], limit):
+            if s == e:
+                continue
+            start, end = offsets[s][0], offsets[e - 1][1]
+            rows.append(
+                {
+                    "tokens": tokens[s:e],
+                    "tags": layers[0][s:e],
+                    "layers": [layer[s:e] for layer in layers],
+                    "offsets": offsets[s:e],
+                    "spans": [x for x in spans if x[0] >= start and x[1] <= end],
+                    "doc": doc,
+                    "line": number,
+                    "line_muc": line,
+                }
+            )
     return rows
+
+
+def to_muc(plain: str, spans: Sequence[tuple[int, int, str, int]]) -> str:
+    """``plain`` with ``<ENAMEX TYPE="...">`` markup for well-nested ``spans``."""
+    opens: dict[int, list[tuple[int, str]]] = {}
+    closes: dict[int, list[int]] = {}
+    for start, end, kind, depth in spans:
+        opens.setdefault(start, []).append((depth, kind))
+        closes.setdefault(end, []).append(depth)
+    out: list[str] = []
+    for i in range(len(plain) + 1):
+        out.extend("</ENAMEX>" for _ in closes.get(i, []))
+        out.extend(f'<ENAMEX TYPE="{kind}">' for _, kind in sorted(opens.get(i, [])))
+        if i < len(plain):
+            out.append(plain[i])
+    return "".join(out)
+
+
+def ner_documents(
+    rows: Sequence[dict[str, Any]], predicted: Sequence[Sequence[tuple[int, int, str, int]]]
+) -> tuple[list[str], list[str]]:
+    """Predicted and gold MUC documents for official scoring.
+
+    ``predicted`` holds each row's entities (line characters). Rows of one line are
+    merged; documents are their lines joined by newlines, in order.
+    """
+    lines: dict[str, dict[int, tuple[str, list[tuple[int, int, str, int]]]]] = {}
+    for row, entities in zip(rows, predicted, strict=True):
+        doc = lines.setdefault(row["doc"], {})
+        _, found = doc.setdefault(row["line"], (row["line_muc"], []))
+        found.extend(entities)
+    system, gold = [], []
+    for name in sorted(lines):
+        numbers = sorted(lines[name])
+        gold.append("\n".join(lines[name][n][0] for n in numbers))
+        system.append(
+            "\n".join(
+                to_muc(parse_muc_line(lines[name][n][0])[0], lines[name][n][1]) for n in numbers
+            )
+        )
+    return system, gold
 
 
 def _muc_files(zf: zipfile.ZipFile) -> dict[str, str]:
@@ -340,20 +416,10 @@ def _load_dp(root: Path) -> dict[str, list[dict[str, Any]]]:
         def read(name: str) -> list[dict[str, Any]]:
             return parse_conll(_text(zf.read(names[name])))
 
-        test: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for row in read(_DP_TEST):
-            key = " ".join(row["tokens"])
-            if key not in seen:
-                seen.add(key)
-                test.append(row)
-        train: list[dict[str, Any]] = []
-        for name in _DP_TRAIN:
-            for row in read(f"TrainingData/{name}"):
-                key = " ".join(row["tokens"])
-                if key not in seen:  # drops repeats and sentences of the test set
-                    seen.add(key)
-                    train.append(row)
+        # As in the shared task: every official training sentence, and the whole test set
+        # (1,123 sentences, the "Total" column of the overview's Table 5).
+        test = read(_DP_TEST)
+        train = [row for name in _DP_TRAIN for row in read(f"TrainingData/{name}")]
     return {"train": train, "test": test}
 
 
@@ -422,6 +488,8 @@ def load_vlsp(spec: Any, root: str | Path | None = None) -> Any:
 
     if spec.kind == "token":
         labels = sorted({t for row in splits["train"] for t in row["tags"]})
+    elif spec.kind == "nested":
+        labels = sorted({t for row in splits["train"] for layer in row["layers"] for t in layer})
     elif spec.kind == "parse":
         labels = sorted({r for row in splits["train"] for r in row["rels"]})
     else:  # absa: the domain's aspect inventory (a schema, the same in every split)
