@@ -248,3 +248,123 @@ def test_retokenize_published_matches_direct_tokenization(
         assert got == want, split
         old_sources = [s.sources.tolist() for s in TokenizedCorpus(old).shards(split)]
         assert [s.sources.tolist() for s in fetched.shards(split)] == old_sources
+
+
+def _mapped_documents(corpus: TokenizedCorpus, split: str) -> list[np.ndarray]:
+    """Documents the way 411d3ad read them: slices of memory-mapped arrays."""
+    out = []
+    for shard in corpus.manifest["splits"][split]["shards"]:
+        base = corpus.directory / split
+        tokens = np.load(base / shard["files"]["tokens"]["path"], mmap_mode="r")
+        offsets = np.load(base / shard["files"]["offsets"]["path"], mmap_mode="r")
+        out += [np.array(tokens[offsets[i] : offsets[i + 1]]) for i in range(offsets.size - 1)]
+    return out
+
+
+def test_positioned_reads_match_memory_map(tmp_path, frozen_corpus, exported_tokenizers):
+    out = tmp_path / "tokens"
+    tokenize_corpus(
+        frozen_corpus, exported_tokenizers[TokenizerKind.ENCODER], out, shard_tokens=300
+    )
+    corpus = TokenizedCorpus(out)
+    for split in ("train", "validation", "test"):
+        want = _mapped_documents(corpus, split)
+        by_index = [s.document(i) for s in corpus.shards(split) for i in range(len(s))]
+        streamed = list(corpus.documents(split))
+        small_chunks = [d for s in corpus.shards(split) for d in s.iter_documents(chunk_tokens=7)]
+        for got in (by_index, streamed, small_chunks):
+            assert len(got) == len(want)
+            for a, b in zip(got, want, strict=True):
+                assert a.dtype == b.dtype == np.uint16
+                assert np.array_equal(a, b)
+    shard = next(corpus.shards("train"))
+    assert np.array_equal(shard.tokens, np.load(shard._tokens.path))
+    with pytest.raises(IndexError):
+        shard.document(len(shard))
+    with pytest.raises(IndexError):
+        shard.document(-1)
+
+
+def test_packed_batches_unchanged_by_positioned_reads(
+    tmp_path, frozen_corpus, exported_tokenizers, monkeypatch
+):
+    from hamic.data import tokenized as module
+    from hamic.training import PackedBatches
+
+    out = tmp_path / "tokens"
+    tokenize_corpus(
+        frozen_corpus, exported_tokenizers[TokenizerKind.ENCODER], out, shard_tokens=300
+    )
+    corpus = TokenizedCorpus(out)
+    batches = PackedBatches(corpus, "train", 32, 3, bos_id=0, eos_id=2, seed=5)
+    got = [batches.next_batch().clone() for _ in range(40)]  # several epochs
+
+    class MappedShard:  # the 411d3ad shard: document = slice of the memory maps
+        def __init__(self, tokens_path, offsets_path, sources=None):
+            self.tokens = np.load(tokens_path, mmap_mode="r")
+            self.offsets = np.load(offsets_path, mmap_mode="r")
+            self.sources = sources
+
+        def __len__(self):
+            return int(self.offsets.size - 1)
+
+        def document(self, index):
+            return self.tokens[self.offsets[index] : self.offsets[index + 1]]
+
+    monkeypatch.setattr(module, "TokenizedShard", MappedShard)
+    reference = PackedBatches(corpus, "train", 32, 3, bos_id=0, eos_id=2, seed=5)
+    for a in got:
+        assert np.array_equal(a.numpy(), reference.next_batch().numpy())
+
+
+def test_positioned_reads_retry_and_fail_loudly(tmp_path, monkeypatch):
+    from hamic.data import tokenized as module
+
+    path = tmp_path / "v.npy"
+    np.save(path, np.arange(100, dtype=np.uint16))
+    vector = module._NpyVector(path)
+    monkeypatch.setattr(module, "READ_RETRY_SECONDS", 0.0)
+    real = module._OPEN_FILES.read
+    failures = {"left": 2}
+
+    def flaky(*args):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise OSError(5, "Input/output error")
+        return real(*args)
+
+    monkeypatch.setattr(module._OPEN_FILES, "read", flaky)
+    assert vector.read(10, 13).tolist() == [10, 11, 12]  # two failures, then success
+    failures["left"] = module.READ_ATTEMPTS
+    with pytest.raises(OSError, match="failed 5 times"):
+        vector.read(0, 1)
+    monkeypatch.setattr(module._OPEN_FILES, "read", real)
+
+    truncated = tmp_path / "t.npy"
+    truncated.write_bytes(path.read_bytes()[:-20])  # header still says 100 elements
+    with pytest.raises(OSError, match="short read"):
+        module._NpyVector(truncated).read(90, 100)
+    with pytest.raises(IndexError):
+        vector.read(99, 101)
+    assert vector.read(5, 5).size == 0
+    np.save(tmp_path / "m.npy", np.zeros((2, 2), dtype=np.uint16))
+    with pytest.raises(ValueError, match="1-D"):
+        module._NpyVector(tmp_path / "m.npy")
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "pread"), reason="POSIX handle cache only")
+def test_open_file_limit(tmp_path):
+    from hamic.data.tokenized import _OpenFiles
+
+    files = _OpenFiles(limit=2)
+    paths = []
+    for i in range(5):
+        paths.append(tmp_path / f"{i}.bin")
+        paths[-1].write_bytes(bytes([i]) * 8)
+    for _ in range(3):
+        for i, p in enumerate(paths):
+            assert files.read(p, 4, 2) == bytes([i]) * 4
+            assert len(files._files) <= 2
+    assert files.read(paths[0], 100, 6) == bytes([0]) * 2  # end of file: fewer bytes
+    files.discard(paths[0])
+    assert paths[0] not in files._files

@@ -18,11 +18,15 @@ directory is self-contained (e.g. for decoding or bits-per-byte). ``tokenized_ma
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import shutil
+import threading
+import time
 import warnings
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -383,20 +387,176 @@ def annotate_sources(corpus_dir: str | Path, tokenized_dir: str | Path) -> dict[
     return manifest
 
 
-@dataclass(frozen=True)
-class TokenizedShard:
-    """One memory-mapped shard."""
+READ_ATTEMPTS = 5
+"""Tries per positioned read before an ``OSError`` is raised."""
+READ_RETRY_SECONDS = 0.5
+"""Wait before the second try; doubles with every further try."""
 
-    tokens: np.ndarray[Any, Any]
-    offsets: np.ndarray[Any, Any]
-    sources: np.ndarray[Any, Any] | None = None
+
+class _OpenFiles:
+    """Read-only file handles kept open for positioned reads, least recently used first.
+
+    A v0.14 split has over 3,000 shard files, more than a default ``ulimit -n``, so at
+    most ``limit`` stay open. On Windows a file is opened per read instead: an open handle
+    there blocks replacing or deleting the file, which tools and tests do.
+    """
+
+    def __init__(self, limit: int = 256) -> None:
+        self.limit = limit
+        self._files: OrderedDict[Path, int] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def read(self, path: Path, size: int, position: int) -> bytes:
+        """Return up to ``size`` bytes of ``path`` from ``position`` (fewer at its end)."""
+        if not hasattr(os, "pread"):
+            with path.open("rb") as stream:
+                stream.seek(position)
+                return stream.read(size)
+        with self._lock:
+            descriptor = self._files.pop(path, None)
+            if descriptor is None:
+                descriptor = os.open(path, os.O_RDONLY)
+                while len(self._files) >= self.limit:
+                    os.close(self._files.popitem(last=False)[1])
+            self._files[path] = descriptor
+            parts = []
+            while size > 0:
+                part = os.pread(descriptor, size, position)
+                if not part:
+                    break
+                parts.append(part)
+                size -= len(part)
+                position += len(part)
+            return b"".join(parts)
+
+    def discard(self, path: Path) -> None:
+        """Close ``path`` if it is open (the next read reopens it)."""
+        with self._lock:
+            descriptor = self._files.pop(path, None)
+        if descriptor is not None:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+
+
+_OPEN_FILES = _OpenFiles()
+
+
+class _NpyVector:
+    """A 1-D ``.npy`` file read with positioned reads, not a memory map.
+
+    On Molab (gVisor) a page fault on a memory-mapped shard occasionally failed and killed
+    the training process with SIGSEGV inside numpy (HAMIC-ES/EM v0.14, 11/2026; caught by
+    faulthandler at the copy of a document out of the map). A failed ``read`` raises
+    ``OSError`` instead, which is retried here.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with path.open("rb") as stream:
+            version = np.lib.format.read_magic(stream)
+            if version == (1, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
+            elif version == (2, 0):
+                shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
+            else:
+                raise ValueError(f"{path}: unsupported .npy version {version}")
+            self.data_start = stream.tell()
+        if len(shape) != 1 or dtype.hasobject:
+            raise ValueError(f"{path}: expected a 1-D numeric array, got {shape} {dtype}")
+        del fortran  # irrelevant for 1-D
+        self.dtype: np.dtype[Any] = dtype
+        self.size = int(shape[0])
+
+    def read(self, start: int, stop: int) -> np.ndarray[Any, Any]:
+        """Elements ``[start, stop)`` as a read-only array.
+
+        Raises:
+            IndexError: The range is outside the array.
+            OSError: The read failed ``READ_ATTEMPTS`` times or returned too few bytes.
+        """
+        if not 0 <= start <= stop <= self.size:
+            raise IndexError(f"{self.path}: range [{start}, {stop}) of {self.size} elements")
+        size = (stop - start) * self.dtype.itemsize
+        if size == 0:
+            return np.empty(0, dtype=self.dtype)
+        position = self.data_start + start * self.dtype.itemsize
+        for attempt in range(1, READ_ATTEMPTS + 1):
+            try:
+                data = _OPEN_FILES.read(self.path, size, position)
+                if len(data) != size:
+                    raise OSError(f"short read: {len(data)} of {size} bytes")
+                return np.frombuffer(data, dtype=self.dtype)
+            except OSError as error:
+                _OPEN_FILES.discard(self.path)
+                if attempt == READ_ATTEMPTS:
+                    raise OSError(
+                        f"{self.path}: read of {size} bytes at {position} failed "
+                        f"{READ_ATTEMPTS} times: {error}"
+                    ) from error
+                time.sleep(READ_RETRY_SECONDS * 2 ** (attempt - 1))
+        raise AssertionError("unreachable")
+
+
+class TokenizedShard:
+    """One shard of a tokenized split.
+
+    Documents are read with positioned file reads (see ``_NpyVector``), so a failing read
+    raises ``OSError`` rather than crashing the process. ``tokens`` and ``offsets`` still
+    memory-map the whole arrays for tools that want them; the training loop uses
+    :meth:`document` only.
+
+    Args:
+        tokens_path: ``<name>.tokens.npy``.
+        offsets_path: ``<name>.offsets.npy``.
+        sources: Per-document source index, or ``None`` when not recorded.
+    """
+
+    def __init__(
+        self,
+        tokens_path: str | Path,
+        offsets_path: str | Path,
+        sources: np.ndarray[Any, Any] | None = None,
+    ) -> None:
+        self._tokens = _NpyVector(Path(tokens_path))
+        self._offsets = _NpyVector(Path(offsets_path))
+        self.sources = sources
+        if self._offsets.size < 1:
+            raise ValueError(f"{offsets_path}: no document boundaries")
+
+    @property
+    def tokens(self) -> np.ndarray[Any, Any]:
+        """All token ids of the shard (memory-mapped)."""
+        mapped: np.ndarray[Any, Any] = np.load(self._tokens.path, mmap_mode="r")
+        return mapped
+
+    @property
+    def offsets(self) -> np.ndarray[Any, Any]:
+        """Document boundaries (memory-mapped)."""
+        mapped: np.ndarray[Any, Any] = np.load(self._offsets.path, mmap_mode="r")
+        return mapped
 
     def __len__(self) -> int:
-        return int(self.offsets.size - 1)
+        return self._offsets.size - 1
 
     def document(self, index: int) -> np.ndarray[Any, Any]:
-        """Token ids of document ``index``."""
-        return self.tokens[self.offsets[index] : self.offsets[index + 1]]
+        """Token ids of document ``index`` (a read-only array)."""
+        if not 0 <= index < len(self):
+            raise IndexError(f"document {index} of {len(self)}")
+        start, stop = (int(v) for v in self._offsets.read(index, index + 2))
+        return self._tokens.read(start, stop)
+
+    def iter_documents(self, chunk_tokens: int = 1 << 23) -> Iterator[np.ndarray[Any, Any]]:
+        """Yield every document in order, reading about ``chunk_tokens`` ids at a time."""
+        offsets = self._offsets.read(0, self._offsets.size)
+        first = 0
+        while first < len(self):
+            last = int(np.searchsorted(offsets, offsets[first] + chunk_tokens, side="right")) - 1
+            last = min(max(last, first + 1), len(self))
+            base = int(offsets[first])
+            chunk = self._tokens.read(base, int(offsets[last]))
+            for index in range(first, last):
+                yield chunk[int(offsets[index]) - base : int(offsets[index + 1]) - base]
+            first = last
 
 
 class TokenizedCorpus:
@@ -477,21 +637,20 @@ class TokenizedCorpus:
         return lengths
 
     def shards(self, split: str) -> Iterator[TokenizedShard]:
-        """Yield memory-mapped shards of ``split`` in order."""
+        """Yield the shards of ``split`` in order."""
         for shard in self.manifest["splits"][split]["shards"]:
             base = self.directory / split
             files = shard["files"]
             yield TokenizedShard(
-                tokens=np.load(base / files["tokens"]["path"], mmap_mode="r"),
-                offsets=np.load(base / files["offsets"]["path"], mmap_mode="r"),
+                base / files["tokens"]["path"],
+                base / files["offsets"]["path"],
                 sources=(np.load(base / files["sources"]["path"]) if "sources" in files else None),
             )
 
     def documents(self, split: str) -> Iterator[np.ndarray[Any, Any]]:
         """Yield every document's token ids in ``split``, in corpus order."""
         for shard in self.shards(split):
-            for index in range(len(shard)):
-                yield shard.document(index)
+            yield from shard.iter_documents()
 
 
 def publish_tokenized(
