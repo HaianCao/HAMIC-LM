@@ -1,6 +1,7 @@
 """Downstream suite: metrics, and fine-tuning of every task kind on tiny synthetic data."""
 
 import warnings
+from dataclasses import replace
 
 import pytest
 
@@ -54,10 +55,13 @@ def test_registry_is_pinned_and_complete():
 # -- fine-tuning ----------------------------------------------------------------------
 
 
-@pytest.fixture
-def model_dir(tmp_path, tokenized):  # noqa: F811
+@pytest.fixture(
+    params=[None, {"value_residual": True, "canon": True}], ids=["plain", "vres-canon"]
+)
+def model_dir(request, tmp_path, tokenized):  # noqa: F811
     config = _config(tmp_path, tokenized, architecture="modernbert")
-    model = build_model(ModelPreset.from_yaml(config.model_preset), seed=0)
+    preset = replace(ModelPreset.from_yaml(config.model_preset), variants=request.param)
+    model = build_model(preset, seed=0)
     return save_for_finetuning(model, tmp_path / "model")
 
 

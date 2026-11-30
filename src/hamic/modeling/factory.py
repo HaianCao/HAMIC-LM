@@ -178,4 +178,9 @@ def build_model(
     if seed is not None:
         torch.manual_seed(seed)
     with torch.device(device):
-        return model_class(config)
+        model = model_class(config)
+    if preset.variants:
+        from hamic.modeling.variants import apply_variants
+
+        model = apply_variants(model, preset.variants)
+    return model

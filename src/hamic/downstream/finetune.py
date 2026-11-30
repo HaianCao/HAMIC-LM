@@ -116,7 +116,8 @@ def save_for_finetuning(model: Any, output_dir: str | Path) -> Path:
     """Save a pretrained (masked-LM) model so task heads can load its encoder.
 
     Training-only switches are reset (sparse prediction). Task models built with
-    ``from_pretrained`` reuse the encoder weights and initialize their own head.
+    ``from_pretrained`` reuse the encoder weights and initialize their own head. Variant
+    models keep ``hamic_variants`` in the config; :func:`run_task` restores them.
     """
     out = Path(output_dir)
     if getattr(model.config, "sparse_prediction", False):
@@ -435,6 +436,8 @@ def run_task(
         AutoModelForTokenClassification,
     )
 
+    from hamic.modeling.variants import load_with_variants
+
     cfg = cfg or FinetuneConfig()
     data = _prepared(data)
     spec = data.spec
@@ -447,8 +450,8 @@ def run_task(
         }
 
         def build() -> Any:
-            return AutoModelForSequenceClassification.from_pretrained(
-                model_dir, num_labels=len(data.labels)
+            return load_with_variants(
+                AutoModelForSequenceClassification, model_dir, num_labels=len(data.labels)
             )
 
         def scores(model: Any, role: str) -> dict[str, float]:
@@ -462,8 +465,8 @@ def run_task(
         }
 
         def build() -> Any:
-            return AutoModelForTokenClassification.from_pretrained(
-                model_dir, num_labels=len(data.labels)
+            return load_with_variants(
+                AutoModelForTokenClassification, model_dir, num_labels=len(data.labels)
             )
 
         def scores(model: Any, role: str) -> dict[str, float]:
@@ -483,7 +486,7 @@ def run_task(
         }
 
         def build() -> Any:
-            return AutoModelForQuestionAnswering.from_pretrained(model_dir)
+            return load_with_variants(AutoModelForQuestionAnswering, model_dir)
 
         def scores(model: Any, role: str) -> dict[str, float]:
             predicted = _predict_answers(model, enc[role], data.splits[role], pad, cfg)

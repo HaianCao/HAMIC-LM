@@ -65,6 +65,8 @@ class ModelPreset:
         rope_theta: RoPE base frequency (ignored by RoBERTa).
         norm_eps: Normalization epsilon.
         label_tolerance: Allowed relative deviation from ``label_parameters``.
+        variants: Experimental architecture options (ModernBERT only); see
+            :mod:`hamic.modeling.variants`. ``None`` is the standard architecture.
     """
 
     name: str
@@ -81,8 +83,15 @@ class ModelPreset:
     rope_theta: float = 10_000.0
     norm_eps: float = 1e-5
     label_tolerance: float = 0.05
+    variants: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        if self.variants is not None:
+            from hamic.modeling.variants import validate_variants
+
+            if self.architecture is not Architecture.MODERNBERT:
+                raise ValueError("Model variants are a ModernBERT option")
+            object.__setattr__(self, "variants", validate_variants(self.variants) or None)
         if self.hidden_size % self.num_heads and self.head_dim is None:
             raise ValueError("hidden_size must be divisible by num_heads unless head_dim is set")
         kv = self.kv_heads
@@ -129,4 +138,6 @@ class ModelPreset:
         """Return a JSON-friendly representation."""
         data = asdict(self)
         data["architecture"] = self.architecture.value
+        if data["variants"] is None:
+            del data["variants"]
         return data
