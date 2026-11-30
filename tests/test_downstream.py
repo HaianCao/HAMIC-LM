@@ -44,10 +44,12 @@ def test_qa_scores_handle_unanswerable_questions():
 
 
 def test_registry_is_pinned_and_complete():
-    assert len(TASKS) == 9
+    assert len(TASKS) == 14
+    assert sum(spec.source == "vlsp" for spec in TASKS.values()) == 5
     for spec in TASKS.values():
-        assert len(spec.revision) == 40
-        assert spec.kind in {"sequence", "pair", "token", "qa"}
+        assert spec.source in {"hub", "vlsp"}
+        assert len(spec.revision) == 40 or spec.source == "vlsp"
+        assert spec.kind in {"sequence", "pair", "token", "qa", "parse", "absa"}
         assert "train" in spec.splits
         assert "test" in spec.splits
 

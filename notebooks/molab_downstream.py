@@ -1,8 +1,10 @@
 """Molab downstream evaluation: fine-tune published HAMIC encoders on the Vietnamese suite.
 
-Nine tasks on eight datasets (PhoNER, VSMEC, ViHSD, ViNLI, ViQuAD2.0, UD-VTB POS,
+Nine Hub tasks on eight datasets (PhoNER, VSMEC, ViHSD, ViNLI, ViQuAD2.0, UD-VTB POS,
 VSFC sentiment/topic, VToC), pinned to Hub revisions; see ``hamic.downstream.tasks`` for
-the deviations from HuITBERT's benchmark. Protocol: AdamW, 10% warmup, batch 32, length
+the deviations from HuITBERT's benchmark. The five VLSP tasks need the official archives
+on local disk and are not selected by default (``notebooks/colab_downstream.ipynb`` runs
+them). Protocol: AdamW, 10% warmup, batch 32, length
 512, up to 10 epochs with early stopping on dev; the learning rate is chosen on dev and test
 is reported as mean and std over seeds. "Quick" mode (one rate, one seed, three epochs)
 is for comparing proxy runs; reports use the full protocol.
@@ -123,7 +125,9 @@ def _(finished, mo):
     from hamic.downstream import TASKS
 
     run = mo.ui.dropdown(options=finished, value=finished[-1] if finished else None, label="Run")
-    tasks = mo.ui.multiselect(options=list(TASKS), value=list(TASKS), label="Tasks")
+    # VLSP tasks need the official archives locally (see hamic.downstream.vlsp).
+    hub_tasks = [name for name, spec in TASKS.items() if spec.source == "hub"]
+    tasks = mo.ui.multiselect(options=list(TASKS), value=hub_tasks, label="Tasks")
     protocol = mo.ui.radio(
         options={
             "Quick (lr 5e-5, 1 seed, 3 epochs) - compare proxy runs": "quick",

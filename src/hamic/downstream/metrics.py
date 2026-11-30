@@ -4,6 +4,11 @@
 * Sequence labelling: entity-level micro F1 over BIO spans (seqeval convention, the usual
   NER metric) and token-level weighted F1 (what HuITBERT reports for PhoNER and POS).
 * Extractive QA with unanswerable questions: SQuAD 2.0 exact match and token F1.
+* POS with gold segmentation: word accuracy.
+* Dependency parsing: UAS and LAS over every word, punctuation included, as in the
+  CoNLL 2018 evaluation script used by VLSP 2020 (``las`` compares only the universal part
+  of the relation, before ``:``; ``las_full`` compares the whole label).
+* Aspect-based sentiment (VLSP 2018): micro F1 over aspects and over (aspect, polarity).
 """
 
 from __future__ import annotations
@@ -15,9 +20,12 @@ from collections import Counter
 from collections.abc import Sequence
 
 __all__ = [
+    "absa_scores",
+    "attachment_scores",
     "classification_scores",
     "entity_f1",
     "qa_scores",
+    "token_accuracy",
     "token_weighted_f1",
 ]
 
@@ -62,6 +70,59 @@ def token_weighted_f1(
     index = {name: i for i, name in enumerate(names)}
     scores = classification_scores([index[p] for p in flat_p], [index[y] for y in flat_y])
     return scores["weighted_f1"]
+
+
+def token_accuracy(predictions: Sequence[Sequence[str]], labels: Sequence[Sequence[str]]) -> float:
+    """Share of tokens whose tag is right (percentage)."""
+    pairs = [
+        (p, y)
+        for pr, gr in zip(predictions, labels, strict=True)
+        for p, y in zip(pr, gr, strict=True)
+    ]
+    return round(100 * sum(p == y for p, y in pairs) / (len(pairs) or 1), 2)
+
+
+def attachment_scores(
+    predicted: Sequence[Sequence[tuple[int, str]]], gold: Sequence[Sequence[tuple[int, str]]]
+) -> dict[str, float]:
+    """UAS, LAS (universal relation) and LAS on full labels (percentages).
+
+    Rows are ``(head, relation)`` per word, heads numbered from 1 with 0 for the root. A
+    predicted row shorter than its gold row (truncated input) counts the rest as wrong.
+    """
+    words = uas = las = full = 0
+    for pred, ref in zip(predicted, gold, strict=True):
+        words += len(ref)
+        for (ph, pr), (gh, gr) in zip(pred, ref, strict=False):
+            if ph == gh:
+                uas += 1
+                full += pr == gr
+                las += pr.split(":")[0] == gr.split(":")[0]
+    total = words or 1
+    return {
+        "uas": round(100 * uas / total, 2),
+        "las": round(100 * las / total, 2),
+        "las_full": round(100 * full / total, 2),
+    }
+
+
+def absa_scores(
+    predicted: Sequence[dict[str, str]], gold: Sequence[dict[str, str]]
+) -> dict[str, float]:
+    """Micro F1 over detected aspects and over (aspect, polarity) pairs (percentages)."""
+    counts = {"aspect": [0, 0, 0], "sentiment": [0, 0, 0]}
+    for pred, ref in zip(predicted, gold, strict=True):
+        for name, p, g in (
+            ("aspect", set(pred), set(ref)),
+            ("sentiment", set(pred.items()), set(ref.items())),
+        ):
+            counts[name][0] += len(p & g)
+            counts[name][1] += len(p - g)
+            counts[name][2] += len(g - p)
+    return {
+        "aspect_f1": round(100 * _f1(*counts["aspect"]), 2),
+        "sentiment_f1": round(100 * _f1(*counts["sentiment"]), 2),
+    }
 
 
 def _spans(tags: Sequence[str]) -> set[tuple[int, int, str]]:

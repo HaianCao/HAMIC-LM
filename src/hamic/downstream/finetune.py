@@ -6,7 +6,12 @@ stopping (patience 2) on the dev metric; the learning rate is chosen per task on
 small grid, and test scores are reported as mean and standard deviation over seeds.
 
 Raw syllable text goes in: token-level datasets are joined with spaces and labels are put
-on the first sub-token of every syllable, so no word segmenter is involved.
+on the first sub-token of every syllable, so no word segmenter is involved. The VLSP POS
+and dependency-parsing sets come with gold words (syllables separated by spaces); a word
+is then represented by its first sub-token.
+
+Mixed precision follows the GPU: bfloat16 where it is native (Ampere and later), float16
+with loss scaling otherwise (T4, V100), float32 on CPU.
 """
 
 from __future__ import annotations
@@ -25,12 +30,16 @@ import numpy as np
 import torch
 
 from hamic.downstream.metrics import (
+    absa_scores,
+    attachment_scores,
     classification_scores,
     entity_f1,
     qa_scores,
+    token_accuracy,
     token_weighted_f1,
 )
 from hamic.downstream.tasks import TaskData
+from hamic.downstream.vlsp import POLARITIES
 
 __all__ = ["FinetuneConfig", "TaskResult", "build_tokenizer", "run_task", "save_for_finetuning"]
 
@@ -53,6 +62,7 @@ class FinetuneConfig:
     qa_stride: int = 128
     qa_max_answer_tokens: int = 64
     device: str = "cuda"
+    precision: str = "auto"  # "auto", "bf16", "fp16" or "fp32"
 
 
 @dataclass
@@ -141,6 +151,32 @@ def _encode_classification(
     ]
 
 
+def _first_subtokens(
+    tokens: Sequence[str], tokenizer: Any, max_length: int
+) -> tuple[list[int], dict[int, int]]:
+    """Ids of ``tokens`` joined by spaces, and the position of each token's first sub-token.
+
+    Tokens cut off by ``max_length`` have no position.
+    """
+    starts, text = [], ""
+    for i, token in enumerate(tokens):
+        if i:
+            text += " "
+        starts.append(len(text))
+        text += token
+    enc = tokenizer(text, truncation=True, max_length=max_length, return_offsets_mapping=True)
+    word_at = {s: i for i, s in enumerate(starts)}
+    first_token: dict[int, int] = {}
+    for position, (start, end) in enumerate(enc["offset_mapping"]):
+        # Byte-level tokens may carry the leading space in their offsets.
+        while start < end and text[start] == " ":
+            start += 1
+        word = word_at.get(start) if end > start else None
+        if word is not None and word not in first_token:
+            first_token[word] = position
+    return list(enc["input_ids"]), first_token
+
+
 def _encode_tokens(
     rows: Sequence[dict[str, Any]], tokenizer: Any, labels: list[str], max_length: int
 ) -> list[dict[str, Any]]:
@@ -148,28 +184,59 @@ def _encode_tokens(
     index = {label: i for i, label in enumerate(labels)}
     features = []
     for row in rows:
-        starts, text = [], ""
-        for i, token in enumerate(row["tokens"]):
-            if i:
-                text += " "
-            starts.append(len(text))
-            text += token
-        enc = tokenizer(text, truncation=True, max_length=max_length, return_offsets_mapping=True)
-        word_at = {s: i for i, s in enumerate(starts)}
-        label_ids, first_token = [], {}
-        for position, (start, end) in enumerate(enc["offset_mapping"]):
-            # Byte-level tokens may carry the leading space in their offsets.
-            while start < end and text[start] == " ":
-                start += 1
-            word = word_at.get(start) if end > start else None
-            if word is not None and word not in first_token:
-                first_token[word] = position
-                label_ids.append(index.get(row["tags"][word], IGNORE))
-            else:
-                label_ids.append(IGNORE)
+        ids, first_token = _first_subtokens(row["tokens"], tokenizer, max_length)
+        label_ids = [IGNORE] * len(ids)
+        for word, position in first_token.items():
+            label_ids[position] = index.get(row["tags"][word], IGNORE)
+        features.append({"input_ids": ids, "labels": label_ids, "first_token": first_token})
+    return features
+
+
+def _encode_parse(
+    rows: Sequence[dict[str, Any]], tokenizer: Any, relations: list[str], max_length: int
+) -> list[dict[str, Any]]:
+    """Words joined by spaces; relation, head position and word mask at first sub-tokens.
+
+    The root is position 0 (``<s>``). A word whose head was cut off is not trained on.
+    """
+    index = {r: i for i, r in enumerate(relations)}
+    features = []
+    for row in rows:
+        ids, first_token = _first_subtokens(row["tokens"], tokenizer, max_length)
+        label_ids = [IGNORE] * len(ids)
+        heads = [IGNORE] * len(ids)
+        word_mask = [0] * len(ids)
+        for word, position in first_token.items():
+            word_mask[position] = 1
+            head = row["heads"][word]
+            head_position = 0 if head == 0 else first_token.get(head - 1)
+            if head_position is not None:
+                heads[position] = head_position
+                label_ids[position] = index.get(row["rels"][word], IGNORE)
         features.append(
-            {"input_ids": enc["input_ids"], "labels": label_ids, "first_token": first_token}
+            {
+                "input_ids": ids,
+                "labels": label_ids,
+                "heads": heads,
+                "word_mask": word_mask,
+                "first_token": first_token,
+            }
         )
+    return features
+
+
+def _encode_absa(
+    rows: Sequence[dict[str, Any]], tokenizer: Any, aspects: list[str], max_length: int
+) -> list[dict[str, Any]]:
+    """One class per aspect: 0 for absent, then 1 + the index in ``POLARITIES``."""
+    encoded = tokenizer([r["text"] for r in rows], truncation=True, max_length=max_length)
+    features = []
+    for ids, row in zip(encoded["input_ids"], rows, strict=True):
+        classes = [0] * len(aspects)
+        for i, aspect in enumerate(aspects):
+            if aspect in row["aspects"]:
+                classes[i] = 1 + POLARITIES.index(row["aspects"][aspect])
+        features.append({"input_ids": ids, "aspect_labels": classes})
     return features
 
 
@@ -235,13 +302,16 @@ def _batches(
             ids[row, : len(f["input_ids"])] = torch.tensor(f["input_ids"])
             mask[row, : len(f["input_ids"])] = 1
         batch: dict[str, torch.Tensor] = {"input_ids": ids, "attention_mask": mask}
-        if isinstance(chunk[0].get("labels"), list):
-            labels = torch.full((len(chunk), length), IGNORE, dtype=torch.long)
-            for row, f in enumerate(chunk):
-                labels[row, : len(f["labels"])] = torch.tensor(f["labels"])
-            batch["labels"] = labels
-        elif "labels" in chunk[0]:
+        for key, fill in (("labels", IGNORE), ("heads", IGNORE), ("word_mask", 0)):
+            if isinstance(chunk[0].get(key), list):  # per sub-token, padded
+                values = torch.full((len(chunk), length), fill, dtype=torch.long)
+                for row, f in enumerate(chunk):
+                    values[row, : len(f[key])] = torch.tensor(f[key])
+                batch[key] = values
+        if "labels" in chunk[0] and "labels" not in batch:
             batch["labels"] = torch.tensor([f["labels"] for f in chunk])
+        if "aspect_labels" in chunk[0]:
+            batch["aspect_labels"] = torch.tensor([f["aspect_labels"] for f in chunk])
         for key in ("start_positions", "end_positions"):
             if key in chunk[0]:
                 batch[key] = torch.tensor([f[key] for f in chunk])
@@ -257,6 +327,27 @@ def _set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def autocast_dtype(device: torch.device, precision: str = "auto") -> torch.dtype | None:
+    """Autocast dtype for ``device`` (``None``: float32).
+
+    ``"auto"`` picks bfloat16 on GPUs that run it natively and float16 on older ones (T4,
+    V100, which only emulate bfloat16, slowly); CPUs stay in float32.
+    """
+    if precision == "fp32" or device.type != "cuda":
+        return None
+    if precision == "bf16":
+        return torch.bfloat16
+    if precision == "fp16":
+        return torch.float16
+    if precision != "auto":
+        raise ValueError(f"Unknown precision {precision!r}")
+    try:
+        native = torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:  # older PyTorch
+        native = torch.cuda.get_device_capability(device)[0] >= 8
+    return torch.bfloat16 if native else torch.float16
 
 
 def _train(
@@ -289,17 +380,25 @@ def _train(
         optimizer,
         lambda s: (s + 1) / warmup if s < warmup else max(0.0, (total - s) / (total - warmup)),
     )
-    autocast = device.type == "cuda"
+    dtype = autocast_dtype(device, cfg.precision)
+    # float16 needs loss scaling; the scaler is a no-op otherwise.
+    scaler = torch.amp.GradScaler(device.type, enabled=dtype == torch.float16)
     best_score, best_state, waited = -math.inf, None, 0
     for epoch in range(cfg.max_epochs):
         model.train()
         for batch in _batches(train, cfg.batch_size, pad_id, True, seed * 1000 + epoch):
             inputs = {k: v.to(device) for k, v in batch.items() if k != "index"}
-            with torch.autocast(device.type, torch.bfloat16, enabled=autocast):
+            with torch.autocast(device.type, dtype or torch.float32, enabled=dtype is not None):
                 loss = model(**inputs).loss
-            loss.backward()
+            if not torch.isfinite(loss):
+                raise FloatingPointError(
+                    f"Non-finite loss {loss.item()} (precision {dtype}); try precision='fp32'"
+                )
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
         score = evaluate(model)
@@ -322,13 +421,16 @@ def _forward(
     model: Any, features: Sequence[dict[str, Any]], pad_id: int, cfg: FinetuneConfig
 ) -> Any:
     device = torch.device(cfg.device)
+    dtype = autocast_dtype(device, cfg.precision)
     model.eval()
     outputs = []
     for batch in _batches(features, cfg.batch_size * 2, pad_id, False, 0):
         inputs = {
-            k: v.to(device) for k, v in batch.items() if k in {"input_ids", "attention_mask"}
+            k: v.to(device)
+            for k, v in batch.items()
+            if k in {"input_ids", "attention_mask", "word_mask"}
         }
-        with torch.autocast(device.type, torch.bfloat16, enabled=device.type == "cuda"):
+        with torch.autocast(device.type, dtype or torch.float32, enabled=dtype is not None):
             out = model(**inputs)
         outputs.append((batch, out))
     return outputs
@@ -355,6 +457,41 @@ def _predict_tags(
             rows.append(
                 [labels[int(best[row, first[w]])] if w in first else "O" for w in range(words)]
             )
+    return rows
+
+
+def _predict_parse(
+    model: Any,
+    feats: Sequence[dict[str, Any]],
+    relations: list[str],
+    pad: int,
+    cfg: FinetuneConfig,
+) -> list[list[tuple[int, str]]]:
+    """``(head, relation)`` per word, heads numbered from 1 (0: root); truncated words absent."""
+    rows: list[list[tuple[int, str]]] = []
+    for batch, out in _forward(model, feats, pad, cfg):
+        heads = out.arc_logits.argmax(-1).cpu()
+        rels = out.rel_logits.argmax(-1).cpu()
+        for row, index in enumerate(batch["index"].tolist()):
+            first = feats[index]["first_token"]
+            word_of = {position: word for word, position in first.items()}
+            words = max(first) + 1 if first else 0
+            parsed = []
+            for w in range(words):
+                head_position = int(heads[row, first[w]])
+                head = 0 if head_position == 0 else word_of.get(head_position, -1) + 1
+                parsed.append((head, relations[int(rels[row, first[w]])]))
+            rows.append(parsed)
+    return rows
+
+
+def _predict_aspects(
+    model: Any, feats: Sequence[dict[str, Any]], aspects: list[str], pad: int, cfg: FinetuneConfig
+) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for _, out in _forward(model, feats, pad, cfg):
+        for classes in out.logits.argmax(-1).cpu().tolist():
+            rows.append({a: POLARITIES[c - 1] for a, c in zip(aspects, classes, strict=True) if c})
     return rows
 
 
@@ -474,10 +611,53 @@ def run_task(
             gold = [
                 row["tags"][: len(p)] for row, p in zip(data.splits[role], predicted, strict=True)
             ]
-            return {
+            scores = {
                 "entity_f1": entity_f1(predicted, gold),
                 "weighted_f1": token_weighted_f1(predicted, gold),
             }
+            if spec.metric == "accuracy":
+                scores["accuracy"] = token_accuracy(predicted, gold)
+            return scores
+
+    elif spec.kind == "parse":
+        from transformers import AutoModelForTokenClassification
+
+        from hamic.downstream.heads import BiaffineParser
+
+        enc = {
+            r: _encode_parse(rows, tokenizer, data.labels, cfg.max_length)
+            for r, rows in data.splits.items()
+        }
+
+        def build() -> Any:
+            base = load_with_variants(AutoModelForTokenClassification, model_dir, num_labels=1)
+            return BiaffineParser(base, len(data.labels))
+
+        def scores(model: Any, role: str) -> dict[str, float]:
+            predicted = _predict_parse(model, enc[role], data.labels, pad, cfg)
+            gold = [list(zip(row["heads"], row["rels"], strict=True)) for row in data.splits[role]]
+            return attachment_scores(predicted, gold)
+
+    elif spec.kind == "absa":
+        from hamic.downstream.heads import AspectClassifier
+
+        enc = {
+            r: _encode_absa(rows, tokenizer, data.labels, cfg.max_length)
+            for r, rows in data.splits.items()
+        }
+        classes = 1 + len(POLARITIES)
+
+        def build() -> Any:
+            base = load_with_variants(
+                AutoModelForSequenceClassification,
+                model_dir,
+                num_labels=len(data.labels) * classes,
+            )
+            return AspectClassifier(base, len(data.labels), classes)
+
+        def scores(model: Any, role: str) -> dict[str, float]:
+            predicted = _predict_aspects(model, enc[role], data.labels, pad, cfg)
+            return absa_scores(predicted, [row["aspects"] for row in data.splits[role]])
 
     elif spec.kind == "qa":
         enc = {

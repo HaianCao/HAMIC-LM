@@ -1,4 +1,4 @@
-"""Vietnamese downstream evaluation suite (fine-tuning on nine tasks)."""
+"""Vietnamese downstream evaluation suite (fine-tuning on fourteen tasks)."""
 
 from hamic.downstream.finetune import (
     FinetuneConfig,

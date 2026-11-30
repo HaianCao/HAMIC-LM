@@ -128,7 +128,7 @@ def _cmd_corpus_benchmark_texts(args: argparse.Namespace) -> int:
     raw = gzip.GzipFile(filename=str(out), mode="wb", mtime=0)
     with io.TextIOWrapper(raw, encoding="utf-8") as stream:
         for name in sorted(TASKS):
-            data = load_task(TASKS[name], cache_dir=args.cache_dir)
+            data = load_task(TASKS[name], cache_dir=args.cache_dir, vlsp_dir=args.vlsp_dir)
             for split, text in task_texts(data):
                 if not text.strip() or text in seen:
                     continue
@@ -507,6 +507,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     texts.add_argument("--out", required=True, help="output .jsonl.gz")
     texts.add_argument("--cache-dir", default="data/downstream-cache")
+    texts.add_argument(
+        "--vlsp-dir", help="folder of the official VLSP archives (default: data/downstream/vlsp)"
+    )
     texts.set_defaults(func=_cmd_corpus_benchmark_texts)
 
     index = corpus.add_parser("index", help="add a frozen corpus to a persistent dedup index")
@@ -671,7 +674,16 @@ def _parser() -> argparse.ArgumentParser:
     downstream.add_argument(
         "--tokenizer", required=True, help="tokenizer.json of the run (e.g. its tokenized dir)"
     )
-    downstream.add_argument("--tasks", nargs="+", help="task names (default: all nine)")
+    downstream.add_argument("--tasks", nargs="+", help="task names (default: all)")
+    downstream.add_argument(
+        "--vlsp-dir", help="folder of the official VLSP archives (default: data/downstream/vlsp)"
+    )
+    downstream.add_argument(
+        "--precision",
+        choices=["auto", "bf16", "fp16", "fp32"],
+        default="auto",
+        help="autocast dtype (auto: bf16 where native, fp16 on T4/V100)",
+    )
     downstream.add_argument("--learning-rates", nargs="+", type=float, default=[2e-5, 5e-5])
     downstream.add_argument("--seeds", nargs="+", type=int, default=[10, 42, 100])
     downstream.add_argument("--max-epochs", type=int, default=10)
@@ -744,10 +756,11 @@ def _cmd_downstream(args: argparse.Namespace) -> int:
         max_epochs=args.max_epochs,
         batch_size=args.batch_size,
         device=device,
+        precision=args.precision,
     )
     results = {"run": args.run, "step": published.step, "tasks": {}}
     for name in names:
-        data = load_task(TASKS[name], cache_dir=str(workdir / "datasets"))
+        data = load_task(TASKS[name], cache_dir=str(workdir / "datasets"), vlsp_dir=args.vlsp_dir)
         result = run_task(
             model_dir, data, tokenizer, cfg, log=lambda line: print(line, flush=True)
         )
