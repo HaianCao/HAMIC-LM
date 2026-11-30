@@ -793,22 +793,30 @@ def run_task(
 
     metric = spec.metric
     dev_by_rate: dict[float, float] = {}
+    # The search runs the first seed at every rate: its model at the chosen rate is the
+    # first seed's final model, so it is scored on test here instead of trained again.
+    first_seed_test: dict[float, dict[str, float]] = {}
     for lr in cfg.learning_rates:
         _set_seed(cfg.seeds[0])
-        _, dev = _train(
+        model, dev = _train(
             build(), enc["train"], pad, lambda m: scores(m, "dev")[metric], lr, cfg.seeds[0], cfg
         )
         dev_by_rate[lr] = dev
+        first_seed_test[lr] = scores(model, "test")
+        del model
         log(f"{spec.name}: lr {lr:g} dev {metric} {dev:.2f}")
     best_lr = max(dev_by_rate, key=lambda k: dev_by_rate[k])
     result = TaskResult(spec.name, metric, best_lr, dev_by_rate)
     for seed in cfg.seeds:
-        _set_seed(seed)
-        model, _ = _train(
-            build(), enc["train"], pad, lambda m: scores(m, "dev")[metric], best_lr, seed, cfg
-        )
-        result.test_by_seed[seed] = scores(model, "test")
+        if seed == cfg.seeds[0]:
+            result.test_by_seed[seed] = first_seed_test[best_lr]
+        else:
+            _set_seed(seed)
+            model, _ = _train(
+                build(), enc["train"], pad, lambda m: scores(m, "dev")[metric], best_lr, seed, cfg
+            )
+            result.test_by_seed[seed] = scores(model, "test")
+            del model
         log(f"{spec.name}: seed {seed} test {result.test_by_seed[seed]}")
-        del model
     result.seconds = time.monotonic() - started
     return result
