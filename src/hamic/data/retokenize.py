@@ -108,7 +108,7 @@ def _convert(job: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(
                     f"old tokenizer round-trip failed: {split}/{shard['name']} document {document}"
                 )
-        prepared = [prepare_text(text) for text in texts]
+        prepared = [prepare_text(text, job.get("text_version", 1)) for text in texts]
         characters += sum(len(text) for text in prepared)
         for encoding in new.encode_batch(prepared, add_special_tokens=False):
             chunks.append(np.asarray(encoding.ids, dtype=dtype))
@@ -233,6 +233,7 @@ def retokenize_published(
                     "dtype": dtype.name,
                     "batch_size": batch_size,
                     "check_every": check_every,
+                    "text_version": int(metadata["spec"].get("text_version", 1)),
                 }
             )
     if max_shards is not None:

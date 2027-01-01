@@ -10,6 +10,9 @@ from hamic.tokenization.trainer import (
     build_tokenizer,
     export_tokenizer,
     prepare_text,
+    text_preparer,
+    text_preparer_for,
+    tokenizer_spec_data,
     train_tokenizer,
 )
 
@@ -28,5 +31,8 @@ __all__ = [
     "export_tokenizer",
     "load_probes",
     "prepare_text",
+    "text_preparer",
+    "text_preparer_for",
+    "tokenizer_spec_data",
     "train_tokenizer",
 ]

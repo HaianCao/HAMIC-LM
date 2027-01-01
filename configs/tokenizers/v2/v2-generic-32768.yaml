@@ -1,0 +1,8 @@
+# HAMIC v2 tokenizer comparison (docs/plans/hamic-v2-plan.md, P3); experiment only.
+# A stock byte-level BPE (RoBERTa/GPT-2 recipe) at ViSyl's size: none of ViSyl's steps.
+name: v2-generic-32768
+vocab_size: 32768
+min_frequency: 2
+model_max_length: 2048
+required_count: 50000
+pipeline: generic

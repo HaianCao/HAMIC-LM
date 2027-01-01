@@ -1,0 +1,28 @@
+# HAMIC v2 proxy corpora (docs/plans/hamic-v2-plan.md, P1): `hamic corpus proxy-build --plan`.
+# Train shards are spread evenly over the published v0.14 corpus (1,596 shards, ~49.5M T1b
+# tokens each), so sources keep their corpus proportions. 110 shards give ~5.4B T1b tokens,
+# enough for the 5B-token trunks of C1 (ViSyl and generic come out a few % lower); 26 of
+# them (evenly spaced) are also segmented, ~1.3B T1b tokens, enough for the 1B screening
+# runs of the segmented arms, which produce ~10% fewer tokens.
+version: 1
+# Manifest + tokenizer only (copied from data/tokenized/v0.14/t1b-bbpe-20544): every shard
+# is under the prefix below; the local remote_files.json still maps to v0.13 paths that no
+# longer exist on the Hub.
+tokenized: D:/HAMIC-v2/src-v0.14
+store: hf-dataset:HaianCao/hamic-data
+prefix: tokenized/v0.14/t1b-bbpe-20544
+out: D:/HAMIC-v2/proxy-v2
+train_shards: 110
+segmented_shards: 26
+heldout_shards: {validation: [0], test: [0]}
+full_arms:
+  visyl-32768: D:/HAMIC-v2/tokenizers/visyl-32768/encoder
+  v2-generic-32768: D:/HAMIC-v2/tokenizers/v2-generic-32768/encoder
+segmented_arms:
+  v2-vncorenlp-32768: {segmenter: vncorenlp, tokenizer: D:/HAMIC-v2/tokenizers/v2-vncorenlp-32768/encoder}
+  v2-underthesea-32768: {segmenter: underthesea, tokenizer: D:/HAMIC-v2/tokenizers/v2-underthesea-32768/encoder, workers: 8}
+original_arm: t1b-20544
+shard_documents: 4000
+segment_workers: 4   # underthesea gets 8: 2.2x slower than VnCoreNLP in the trial
+lookahead: 6     # segmented chunks hold their text until underthesea is done
+min_free_gb: 20

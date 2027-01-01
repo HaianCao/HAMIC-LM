@@ -1,4 +1,5 @@
 import datetime as dt
+import glob
 import shutil
 import sys
 from pathlib import Path
@@ -258,6 +259,15 @@ def test_shipped_train_configs_are_valid(path):
         "v012-bbpe-48k": 48000,
         "v012-bbpe-64k": 64000,
     }
+    vocab_of.update(  # tokenizer-ablation arms, named after configs/tokenizers/ablation
+        {
+            Path(p).stem: yaml.safe_load(Path(p).read_text(encoding="utf-8"))["vocab_size"]
+            for p in glob.glob("configs/tokenizers/ablation/*.yaml")
+            + glob.glob("configs/tokenizers/v2/*.yaml")
+            + ["configs/tokenizers/visyl-32768.yaml"]
+        }
+    )
+    vocab_of["t1b-20544"] = 20544  # v2 proxy arm tokenized with the v1 T1b tokenizer
     assert preset.vocab_size == vocab_of[Path(config.tokenized).name]
 
 

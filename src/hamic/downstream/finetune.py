@@ -67,6 +67,10 @@ class FinetuneConfig:
     # Learning rate of task heads trained from scratch on top of the encoder (the biaffine
     # parser); stock classification layers use the task learning rate.
     head_lr: float = 1e-3
+    # HAMIC's text preparation (look-alike folding) before tokenizing; off for other
+    # encoders, which get text as their own pipeline expects it.
+    prepare_text: bool = True
+    text_version: int = 1
 
 
 @dataclass
@@ -160,8 +164,22 @@ def _first_subtokens(
 ) -> tuple[list[int], dict[int, int]]:
     """Ids of ``tokens`` joined by spaces, and the position of each token's first sub-token.
 
-    Tokens cut off by ``max_length`` have no position.
+    Tokens cut off by ``max_length`` have no position. Slow tokenizers (no offset mapping,
+    e.g. PhoBERT's) tokenize every token on its own, which is how they split words anyway.
     """
+    if not getattr(tokenizer, "is_fast", True):
+        ids = [int(tokenizer.cls_token_id)]
+        positions: dict[int, int] = {}
+        for i, token in enumerate(tokens):
+            pieces = tokenizer.encode(token, add_special_tokens=False) or [
+                int(tokenizer.unk_token_id)
+            ]
+            if len(ids) + len(pieces) > max_length - 1:
+                break
+            positions[i] = len(ids)
+            ids.extend(int(p) for p in pieces)
+        ids.append(int(tokenizer.sep_token_id))
+        return ids, positions
     starts, text = [], ""
     for i, token in enumerate(tokens):
         if i:
@@ -629,7 +647,7 @@ def _predict_answers(
     return answers
 
 
-def _prepared(data: TaskData) -> TaskData:
+def _prepared(data: TaskData, version: int = 1) -> TaskData:
     """``data`` after :func:`hamic.tokenization.prepare_text`, as in pretraining.
 
     Every text field is prepared; lengths are unchanged, so answer spans stay valid.
@@ -638,7 +656,7 @@ def _prepared(data: TaskData) -> TaskData:
 
     def fold(value: Any) -> Any:
         if isinstance(value, str):
-            return prepare_text(value)
+            return prepare_text(value, version)
         if isinstance(value, list):
             return [fold(v) for v in value]
         if isinstance(value, dict):
@@ -669,7 +687,8 @@ def run_task(
     from hamic.modeling.variants import load_with_variants
 
     cfg = cfg or FinetuneConfig()
-    data = _prepared(data)
+    if cfg.prepare_text:
+        data = _prepared(data, cfg.text_version)
     spec = data.spec
     pad = int(tokenizer.pad_token_id)
     started = time.monotonic()

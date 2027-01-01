@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import glob
 import json
 import os
@@ -198,6 +199,25 @@ def _cmd_corpus_tokenize(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_corpus_segment(args: argparse.Namespace) -> int:
+    from hamic.text.segmentation import segment_sample
+
+    manifest = segment_sample(args.sample, args.out, args.segmenter, workers=args.workers)
+    _print_json(manifest["segmented"])
+    return 0
+
+
+def _cmd_corpus_proxy_build(args: argparse.Namespace) -> int:
+    from hamic.data.proxy_pipeline import ProxyPlan, build_proxy, estimate
+
+    plan = ProxyPlan.from_yaml(args.plan)
+    if args.estimate:
+        _print_json(estimate(plan))
+        return 0
+    _print_json(build_proxy(plan, max_chunks=args.max_chunks, merge=not args.no_merge))
+    return 0
+
+
 def _cmd_corpus_tokenize_samples(args: argparse.Namespace) -> int:
     from hamic.data import tokenize_samples
 
@@ -325,6 +345,7 @@ def _cmd_corpus_sample_tokenized(args: argparse.Namespace) -> int:
         batch_size=args.batch_size,
         shard_indices=args.shard_index or None,
         split=args.split,
+        lossy_ok=args.lossy_ok,
     )
     _print_json(
         {
@@ -362,11 +383,12 @@ def _tokenizer_name(directory: Path) -> str:
 def _cmd_tokenizer_eval(args: argparse.Namespace) -> int:
     from tokenizers import Tokenizer
 
-    from hamic.tokenization import TokenizerEvaluator, prepare_text
+    from hamic.tokenization import TokenizerEvaluator, text_preparer_for
 
     tokenizer = Tokenizer.from_file(str(Path(args.tokenizer) / "tokenizer.json"))
+    prepare = text_preparer_for(args.tokenizer) or (lambda text: text)
     report = TokenizerEvaluator(tokenizer, name=_tokenizer_name(Path(args.tokenizer))).run(
-        prepare_text(text) for text in _texts(_expand(args.corpus), args.limit)
+        prepare(text) for text in _texts(_expand(args.corpus), args.limit)
     )
     data = report.to_dict()
     if args.out:
@@ -440,10 +462,41 @@ def _cmd_branch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_queue(args: argparse.Namespace) -> int:
+    from hamic.runtime.queue import QueueRun, run_session
+
+    outcome = run_session(
+        [QueueRun.from_yaml(path) for path in args.runs],
+        _store(args.store),
+        args.store,
+        args.workdir,
+        args.logs,
+        owner=args.owner,
+        session_hours=args.session_hours,
+        gpus=args.gpus,
+        reserve_hours=args.reserve_hours,
+        min_hours=args.min_hours,
+        seed_files=args.seed_files,
+    )
+    return 1 if outcome["failed"] else 0
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     from hamic.training import PretrainConfig, Pretrainer
 
     config = PretrainConfig.from_yaml(args.config)
+    # Session limits are operational (not in the identity): a launcher running several runs
+    # in one Kaggle session gives each the time left in that session.
+    limits = {
+        key: value
+        for key, value in (
+            ("session_soft_hours", args.session_soft_hours),
+            ("session_hard_hours", args.session_hard_hours),
+        )
+        if value is not None
+    }
+    if limits:
+        config = dataclasses.replace(config, **limits)
     result = Pretrainer(config, _store(args.store), args.workdir).run(
         stop_after_steps=args.stop_after_steps
     )
@@ -511,6 +564,24 @@ def _parser() -> argparse.ArgumentParser:
     tokenize_sample.add_argument("--out", required=True)
     tokenize_sample.add_argument("--shard-tokens", type=int, default=50_000_000)
     tokenize_sample.set_defaults(func=_cmd_corpus_tokenize_samples)
+
+    segment = corpus.add_parser(
+        "segment", help="copy a decoded sample with word-segmented text (tokenizer ablation)"
+    )
+    segment.add_argument("--sample", required=True, help="decoded sample directory")
+    segment.add_argument("--out", required=True)
+    segment.add_argument("--segmenter", required=True, choices=["vncorenlp", "underthesea"])
+    segment.add_argument("--workers", type=int, default=4)
+    segment.set_defaults(func=_cmd_corpus_segment)
+
+    proxy = corpus.add_parser(
+        "proxy-build", help="v2 proxy corpora: decode, segment and tokenize as a pipeline"
+    )
+    proxy.add_argument("--plan", required=True, help="YAML plan (configs/data/proxy-v2.yaml)")
+    proxy.add_argument("--max-chunks", type=int, help="trial on the first N chunks")
+    proxy.add_argument("--no-merge", action="store_true", help="leave per-chunk outputs")
+    proxy.add_argument("--estimate", action="store_true", help="print the selection only")
+    proxy.set_defaults(func=_cmd_corpus_proxy_build)
 
     store_help = "local:<dir>, hf:<namespace/repo> or hf-dataset:<namespace/repo>"
     prefix_help = "remote prefix (default: tokenized/<parent dir>/<dir>)"
@@ -632,6 +703,11 @@ def _parser() -> argparse.ArgumentParser:
         default=[],
         help="decode this exact split-shard index instead of quantiles (repeatable)",
     )
+    sample_tokens.add_argument(
+        "--lossy-ok",
+        action="store_true",
+        help="count (not fail on) documents whose decoded text re-encodes differently",
+    )
     sample_tokens.set_defaults(func=_cmd_corpus_sample_tokenized)
 
     tok = sub.add_parser("tokenizer", help="tokenizer training and evaluation").add_subparsers(
@@ -661,6 +737,10 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--store", required=True, help="local:<dir> or hf:<namespace/repo>")
     train.add_argument("--workdir", required=True, help="local scratch directory")
     train.add_argument("--stop-after-steps", type=int, help="drill: stop without a checkpoint")
+    train.add_argument(
+        "--session-soft-hours", type=float, help="override: stop taking steps after this long"
+    )
+    train.add_argument("--session-hard-hours", type=float, help="override: hard session limit")
     train.set_defaults(func=_cmd_train)
 
     branch = sub.add_parser(
@@ -674,6 +754,21 @@ def _parser() -> argparse.ArgumentParser:
     branch.add_argument("--run-id", help="default: <trunk run id>-d<milestone>")
     branch.add_argument("--out", required=True, help="branch config YAML to write")
     branch.set_defaults(func=_cmd_branch)
+
+    queue = sub.add_parser(
+        "queue", help="train a list of runs in one time-limited session (Kaggle, Colab)"
+    )
+    queue.add_argument("--runs", nargs="+", required=True, help="configs in priority order")
+    queue.add_argument("--store", required=True, help="local:<dir> or hf:<namespace/repo>")
+    queue.add_argument("--workdir", required=True, help="local scratch directory")
+    queue.add_argument("--logs", required=True, help="per-run log directory")
+    queue.add_argument("--owner", required=True, help="lease owner, e.g. kaggle or colab")
+    queue.add_argument("--session-hours", type=float, required=True, help="time left now")
+    queue.add_argument("--gpus", type=int, default=1, help="one worker per GPU")
+    queue.add_argument("--reserve-hours", type=float, default=0.6)
+    queue.add_argument("--min-hours", type=float, default=1.0)
+    queue.add_argument("--seed-files", nargs="*", default=[], help="copied into each workdir")
+    queue.set_defaults(func=_cmd_queue)
 
     drill = sub.add_parser("drill", help="checkpoint/strict-resume recovery drill")
     drill.add_argument("--store", required=True, help="local:<dir> or hf:<namespace/repo>")
@@ -784,8 +879,13 @@ def _cmd_downstream(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir)
     published = load_published_model(_store(args.store), args.run, device="cpu")
     model_dir = save_for_finetuning(published.model, workdir / "models" / args.run)
+    from hamic.tokenization import tokenizer_spec_data
+
     tokenizer = build_tokenizer(args.tokenizer)
+    tokenizer_spec = tokenizer_spec_data(args.tokenizer)
     cfg = FinetuneConfig(
+        prepare_text=tokenizer_spec.get("pipeline", "hamic") != "generic",
+        text_version=int(tokenizer_spec.get("text_version", 1)),
         learning_rates=tuple(args.learning_rates),
         seeds=tuple(args.seeds),
         max_epochs=args.max_epochs,

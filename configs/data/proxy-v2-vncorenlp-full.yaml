@@ -1,0 +1,20 @@
+# HAMIC v2 P5b input: the VnCoreNLP arm on every P1 train shard (docs/plans/hamic-v2-plan.md).
+# Same 110 train shards as proxy-v2.yaml (same selection rule), all segmented: ~4.8B tokens,
+# for a 5B-token VnCoreNLP trunk that checks the ViSyl-VnCoreNLP ranking at 1/2/5B. Only
+# this arm is built; ViSyl and generic come from proxy-v2.yaml. Run after P1 (CPU).
+version: 1
+tokenized: D:/HAMIC-v2/src-v0.14
+store: hf-dataset:HaianCao/hamic-data
+prefix: tokenized/v0.14/t1b-bbpe-20544
+out: D:/HAMIC-v2/proxy-v2-vncorenlp-full
+train_shards: 110
+segmented_shards: 110
+heldout_shards: {validation: [0], test: [0]}
+full_arms: {}
+segmented_arms:
+  v2-vncorenlp-32768: {segmenter: vncorenlp, tokenizer: D:/HAMIC-v2/tokenizers/v2-vncorenlp-32768/encoder, workers: 8}
+original_arm: null
+shard_documents: 4000
+segment_workers: 8
+lookahead: 4
+min_free_gb: 20

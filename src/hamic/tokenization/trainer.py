@@ -8,10 +8,11 @@ but :func:`prepare_text` is inside ``tokenizer.json``, including NFKC, so NFD in
 
 from __future__ import annotations
 
+import functools
 import json
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,9 @@ __all__ = [
     "prepare_text",
     "required_characters",
     "required_strings",
+    "text_preparer",
+    "text_preparer_for",
+    "tokenizer_spec_data",
     "train_tokenizer",
 ]
 
@@ -96,6 +100,16 @@ _DIGIT_PAIRS = (
     r"|Ġ?[0-9]{1,2}(?=(?:[0-9]{2})*(?![0-9]))"
 )
 
+# ``digits: single``: every digit its own piece, the space before a number staying on its
+# first digit ("Ġ2|0|2|7"), so any number is spelled with the same 20 digit tokens and
+# its place values stay visible (LLaMA and PaLM split digits the same way).
+_DIGIT_SINGLE = r"Ġ?[0-9]"
+DIGIT_MODES = {"pairs": _DIGIT_PAIRS, "single": _DIGIT_SINGLE}
+
+# GPT-2's pre-tokenizer regex (without the English contractions), except that letters
+# joined by "_" (a segmented word, "Hà_Nội") form one piece. Used with ``segmenter``.
+_SEGMENTED_WORDS = r" ?\p{L}+(?:_\p{L}+)*| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
+
 
 class TokenizerKind(str, Enum):
     """Which model family the exported tokenizer serves."""
@@ -111,8 +125,9 @@ class TokenizerVocabularyError(RuntimeError):
 
 
 def build_tokenizer(spec: TokenizerSpec) -> Tokenizer:
-    """Create the untrained HAMIC tokenizer pipeline (``spec`` sets only training details)."""
-    del spec  # one pipeline for every spec; kept for a uniform signature
+    """Create the untrained tokenizer pipeline of ``spec`` (see :class:`TokenizerSpec`)."""
+    if spec.pipeline == "generic":
+        return _generic_tokenizer(spec)
     tokenizer = Tokenizer(models.BPE())
     rules: list[Any] = [
         # The corpus pipeline's representation cleanup (hamic.text.normalization).
@@ -135,16 +150,51 @@ def build_tokenizer(spec: TokenizerSpec) -> Tokenizer:
         normalizers.Replace(Regex(r"(?<=\s)" + pattern + r"(?=[\p{L}\p{N}])"), quote + " ")
         for quote, pattern in _QUOTE_PATTERNS.items()
     ]
-    tokenizer.normalizer = normalizers.Sequence(rules)
-    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
-        [
-            pre_tokenizers.ByteLevel(add_prefix_space=True, use_regex=True),
-            pre_tokenizers.Split(Regex(_DIGIT_PAIRS), behavior="isolated"),
+    if spec.segmenter is None:
+        tokenizer.normalizer = normalizers.Sequence(rules)
+        words: list[pre_tokenizers.PreTokenizer] = [
+            pre_tokenizers.ByteLevel(add_prefix_space=True, use_regex=True)
         ]
+    else:
+        # A segmented word (``Hà_Nội``) stays one pre-token, as fastBPE sees PhoBERT's
+        # words. The prefix space moves to the normalizer: ByteLevel would add one to
+        # every split piece once the regex runs outside it.
+        tokenizer.normalizer = normalizers.Sequence([*rules, normalizers.Prepend(" ")])
+        words = [
+            pre_tokenizers.Split(Regex(_SEGMENTED_WORDS), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [*words, pre_tokenizers.Split(Regex(DIGIT_MODES[spec.digits]), behavior="isolated")]
     )
     tokenizer.decoder = decoders.Sequence(
         [decoders.ByteLevel(), decoders.Fuse(), decoders.Replace(Regex(_VIRTUAL_SPACE), "")]
     )
+    tokenizer.post_processor = processors.ByteLevel(trim_offsets=True)
+    return tokenizer
+
+
+def _generic_tokenizer(spec: TokenizerSpec) -> Tokenizer:
+    """A stock byte-level BPE (RoBERTa/GPT-2 recipe): the ablation's "general" tokenizer.
+
+    No normalizer, no prefix space, GPT-2's regex (digits in runs, letters split from
+    marks), no virtual spaces. Only the HAMIC cleanup of whitespace stays, so both read
+    the same text layout.
+    """
+    tokenizer = Tokenizer(models.BPE())
+    tokenizer.normalizer = normalizers.Sequence(
+        [normalizers.Replace("\r\n", "\n"), normalizers.Replace("\r", "\n"), normalizers.Strip()]
+    )
+    if spec.segmenter is None:
+        tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+    else:
+        tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(_SEGMENTED_WORDS), behavior="isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+    tokenizer.decoder = decoders.ByteLevel()
     tokenizer.post_processor = processors.ByteLevel(trim_offsets=True)
     return tokenizer
 
@@ -159,15 +209,55 @@ def _confusable_rules() -> list[Any]:
     return [normalizers.Replace(a, b) for a, b in data["always"].items()]
 
 
-def prepare_text(text: str) -> str:
+TEXT_VERSIONS = (1, 2)
+"""``TokenizerSpec.text_version``: 1 is T1b's text preparation, 2 is ViSyl's."""
+
+
+def prepare_text(text: str, version: int = 1) -> str:
     """What HAMIC applies to every text before the tokenizer sees it.
 
-    Folds look-alike letters next to Latin letters (:mod:`hamic.text.lookalikes`), one
-    character for one, so offsets into the original text stay valid.
+    Every step replaces one character by one, so offsets into the original text stay
+    valid. Version 1 (T1b): look-alike letters next to Latin letters are folded
+    (:mod:`hamic.text.lookalikes`, table ``latin_context``). Version 2 (ViSyl): the
+    extended look-alike table (``latin_context_v3``), then one tone-mark position for the
+    open syllables oa/oe/uy (:mod:`hamic.text.tone`, ``hoá`` to ``hóa``).
     """
     from hamic.text.lookalikes import fold_lookalikes
 
-    return fold_lookalikes(text)
+    if version not in TEXT_VERSIONS:
+        raise ValueError(f"text version must be one of {TEXT_VERSIONS}")
+    if version == 1:
+        return fold_lookalikes(text)
+    from hamic.text.tone import normalize_tone_placement
+
+    return normalize_tone_placement(fold_lookalikes(text, version=3))
+
+
+def text_preparer(spec: TokenizerSpec | dict[str, Any]) -> Callable[[str], str] | None:
+    """The text preparation of a tokenizer spec (``None``: the generic pipeline, no step)."""
+    data = spec.to_dict() if isinstance(spec, TokenizerSpec) else dict(spec)
+    if data.get("pipeline", "hamic") == "generic":
+        return None
+    return functools.partial(prepare_text, version=int(data.get("text_version", 1)))
+
+
+def tokenizer_spec_data(path: str | Path) -> dict[str, Any]:
+    """The spec stored in ``hamic_tokenizer.json`` next to ``path`` ({} when absent).
+
+    ``path`` is a tokenizer directory or a ``tokenizer.json`` inside one.
+    """
+    directory = Path(path)
+    if directory.is_file():
+        directory = directory.parent
+    metadata = directory / "hamic_tokenizer.json"
+    if not metadata.is_file():
+        return {}
+    return dict(json.loads(metadata.read_text(encoding="utf-8")).get("spec", {}))
+
+
+def text_preparer_for(path: str | Path) -> Callable[[str], str] | None:
+    """:func:`text_preparer` of the tokenizer at ``path`` (T1b's when it has no metadata)."""
+    return text_preparer(tokenizer_spec_data(path))
 
 
 def required_strings(spec: TokenizerSpec) -> list[str]:
@@ -233,10 +323,13 @@ def frequent_characters(spec: TokenizerSpec, counts: Counter[str]) -> list[str]:
 
 
 def _prepared(texts: Iterable[str], spec: TokenizerSpec) -> Iterator[str]:
+    if spec.pipeline == "generic":  # the stock recipe: the text as it is, nothing added
+        yield from texts
+        return
     yield from _required_documents(spec)
     counts: Counter[str] = Counter()
     for text in texts:
-        text = prepare_text(text)
+        text = prepare_text(text, spec.text_version)
         counts.update(text)
         yield text
     # BPE counts pairs over the whole iterator, so these may come last.

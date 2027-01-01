@@ -243,6 +243,7 @@ def sample_published_tokenized(
     shard_documents: int = 50_000,
     batch_size: int = 256,
     shard_indices: Sequence[int] | None = None,
+    lossy_ok: bool = False,
     split: str = "train",
 ) -> dict[str, Any]:
     """Decode a distributed sample of published token shards back to cleaned text.
@@ -262,6 +263,9 @@ def sample_published_tokenized(
         source_weights: Repetition/thinning weight per recorded source id.
         shard_documents: Documents per decoded output shard.
         batch_size: Documents decoded and round-trip checked together.
+        lossy_ok: Count documents whose decoded text does not re-encode to the same ids
+            instead of failing (T1b's decoder drops a real space after an opener, as in
+            "( Con", which reads like its virtual space; ~0.15% of documents).
         shard_indices: Exact split-shard indices to decode. ``None`` selects evenly spaced
             quantiles from ``target_tokens``. This supports explicit source-coverage shards.
         split: Published corpus split to sample (``train``, ``validation`` or ``test``).
@@ -314,6 +318,7 @@ def sample_published_tokenized(
     source_characters: dict[str, int] = {}
     decoded_documents = 0
     decoded_characters = 0
+    lossy_documents = 0
     covered_tokens = 0
     selected_records: list[dict[str, Any]] = []
 
@@ -355,7 +360,9 @@ def sample_published_tokenized(
                 for offset, (ids, text, restored) in enumerate(
                     zip(id_batches, texts, encoded, strict=True), start=start
                 ):
-                    if restored.ids != ids:
+                    if restored.ids != ids and lossy_ok:
+                        lossy_documents += 1
+                    elif restored.ids != ids:
                         raise ValueError(
                             f"tokenizer round-trip failed at {shard['name']} document {offset}"
                         )
@@ -407,6 +414,7 @@ def sample_published_tokenized(
             "seed": seed,
             "target_tokens": target_tokens,
             "covered_tokens": covered_tokens,
+            "lossy_documents": lossy_documents,
             "source_weights": weights,
             "roundtrip_checked": True,
         },

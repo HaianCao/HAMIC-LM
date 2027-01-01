@@ -8,7 +8,10 @@ from typing import Any
 
 import yaml
 
-__all__ = ["SpecialTokens", "TokenizerSpec"]
+__all__ = ["PIPELINES", "SEGMENTERS", "SpecialTokens", "TokenizerSpec"]
+
+PIPELINES = ("hamic", "generic")
+SEGMENTERS = ("vncorenlp", "underthesea")
 
 
 @dataclass(frozen=True)
@@ -50,7 +53,11 @@ class TokenizerSpec:
     """Everything that defines a tokenizer's identity.
 
     HAMIC has one tokenizer pipeline (:func:`hamic.tokenization.build_tokenizer`); a spec
-    only sets its size and training details. The pipeline:
+    sets its size and training details. Two experiment-only options exist for the
+    tokenizer ablation (``docs/plans/tokenizer-ablation-plan.md``): ``pipeline="generic"``
+    (a stock RoBERTa/GPT-2 byte-level BPE, none of the steps below) and ``segmenter``
+    (the text is word-segmented first, ``Hà_Nội``, see :mod:`hamic.text.segmentation`).
+    The HAMIC pipeline:
 
     - text first goes through :func:`hamic.tokenization.prepare_text`, which folds
       Cyrillic, Greek and small-capital look-alikes next to a Latin letter ("пgười" to
@@ -66,8 +73,9 @@ class TokenizerSpec:
       uses the same "␣Hà" as running text (the decoder removes it again);
     - byte-level pre-tokenizer with a prefix space (RoBERTa), so the first word of a text
       uses its running-text token;
-    - digits: runs of up to four stay whole (years, the ``000`` of ``1.000.000``); longer
-      runs are cut into pairs counted from the right (``09|12|34|56|78``);
+    - digits (``digits``): T1b keeps runs of up to four whole (years, the ``000`` of
+      ``1.000.000``) and cuts longer runs into pairs from the right (``09|12|34|56|78``);
+      ViSyl splits every digit (``2|0|2|7``);
     - the strings of ``resources/required_tokens.yaml`` (frequent emoji, symbols,
       emoticons; every Vietnamese letter with a diacritic) and every character at least
       ``CHARACTER_SHARE`` frequent in the training text are added to the training text,
@@ -82,6 +90,21 @@ class TokenizerSpec:
         required_count: Synthetic occurrences per form (alone, after a space) of each
             required string, Vietnamese letter and frequent character in the training
             text.
+        pipeline: ``"hamic"`` (above) or ``"generic"``: no normalizer, no look-alike
+            folding, byte-level pre-tokenizer without a prefix space, digits grouped as
+            GPT-2 does, no required strings (experiment only).
+        segmenter: ``None``, ``"vncorenlp"`` or ``"underthesea"``. The text the tokenizer
+            reads (training, corpus, fine-tuning) is word-segmented by that segmenter
+            beforehand, syllables of a word joined by ``_``; the pre-tokenizer keeps such
+            a word as one unit, so BPE can learn it whole (experiment only).
+        text_version: Text preparation (:func:`hamic.tokenization.prepare_text`): 1 is
+            T1b's (look-alike table ``latin_context``); 2 is ViSyl's (extended look-alike
+            table, one tone-mark position for oa/oe/uy). Left out of :meth:`to_dict` at 1,
+            so T1b's identity is unchanged.
+        digits: ``"pairs"`` (T1b: runs of up to four digits whole, longer runs in pairs
+            from the right) or ``"single"`` (ViSyl: one piece per digit, so every number
+            uses the same digit tokens). Left out of :meth:`to_dict` at ``"pairs"``;
+            ignored by the generic pipeline.
     """
 
     name: str
@@ -90,6 +113,10 @@ class TokenizerSpec:
     model_max_length: int = 2048
     special_tokens: SpecialTokens = field(default_factory=SpecialTokens)
     required_count: int = 50_000
+    pipeline: str = "hamic"
+    segmenter: str | None = None
+    text_version: int = 1
+    digits: str = "pairs"
 
     def __post_init__(self) -> None:
         minimum = 256 + len(self.special_tokens.ordered)
@@ -97,6 +124,14 @@ class TokenizerSpec:
             raise ValueError(f"vocab_size must be at least {minimum} (bytes + specials)")
         if self.required_count < 1:
             raise ValueError("required_count must be positive")
+        if self.pipeline not in PIPELINES:
+            raise ValueError(f"pipeline must be one of {PIPELINES}")
+        if self.segmenter is not None and self.segmenter not in SEGMENTERS:
+            raise ValueError(f"segmenter must be None or one of {SEGMENTERS}")
+        if self.text_version not in (1, 2):
+            raise ValueError("text_version must be 1 (T1b) or 2 (ViSyl)")
+        if self.digits not in ("pairs", "single"):
+            raise ValueError("digits must be 'pairs' or 'single'")
 
     @classmethod
     def from_mapping(cls, data: dict[str, Any]) -> TokenizerSpec:
@@ -112,5 +147,18 @@ class TokenizerSpec:
             return cls.from_mapping(yaml.safe_load(stream))
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-friendly representation."""
-        return asdict(self)
+        """Return a JSON-friendly representation.
+
+        The experiment options are left out at their defaults, so the HAMIC tokenizer's
+        identity is what it was before they existed.
+        """
+        data = asdict(self)
+        if data["pipeline"] == "hamic":
+            del data["pipeline"]
+        if data["segmenter"] is None:
+            del data["segmenter"]
+        if data["text_version"] == 1:
+            del data["text_version"]
+        if data["digits"] == "pairs":
+            del data["digits"]
+        return data

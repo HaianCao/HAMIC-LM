@@ -26,7 +26,7 @@ import threading
 import time
 import warnings
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -149,11 +149,59 @@ def _batched(
         yield batch
 
 
-def _text_preparation() -> dict[str, Any]:
-    """Manifest record of :func:`hamic.tokenization.prepare_text` (its look-alike table)."""
+def _encoded_batches(
+    tokenizer: Any,
+    batches: Iterable[list[tuple[str, str]]],
+    prepare: Callable[[str], str] | None,
+) -> Iterator[tuple[list[Any], list[tuple[str, str]]]]:
+    """``(encodings, batch)`` per batch, preparing the next batch while this one encodes.
+
+    ``encode_batch`` releases the GIL while its Rust threads work, so one Python thread
+    can run :func:`hamic.tokenization.prepare_text` on the next batch meanwhile (ViSyl,
+    held-out sample, 16 CPUs: 6.3 -> 9.0M characters/s, identical ids). Reading the input
+    also happens in that thread.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    iterator = iter(batches)
+
+    def next_prepared() -> tuple[list[str], list[tuple[str, str]]] | None:
+        batch = next(iterator, None)
+        if batch is None:
+            return None
+        return [prepare(text) if prepare else text for text, _ in batch], batch
+
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(next_prepared)
+        while (item := pending.result()) is not None:
+            pending = pool.submit(next_prepared)
+            texts, batch = item
+            yield tokenizer.encode_batch(texts, add_special_tokens=False), batch
+
+
+def _text_preparation(prepare: bool = True, text_version: int = 1) -> dict[str, Any]:
+    """Manifest record of :func:`hamic.tokenization.prepare_text` (table and version)."""
     from hamic.text.lookalikes import lookalike_identity
 
-    return {"lookalikes": lookalike_identity()}
+    if not prepare:
+        return {"lookalikes": None}
+    record: dict[str, Any] = {"lookalikes": lookalike_identity()}
+    if text_version != 1:  # T1b manifests keep their old form
+        record["text_version"] = text_version
+    return record
+
+
+def _preparer(tokenizer_dir: str | Path) -> Callable[[str], str] | None:
+    """``prepare_text``, or ``None`` for a generic-pipeline tokenizer (text as it is)."""
+    from hamic.tokenization import text_preparer_for
+
+    return text_preparer_for(tokenizer_dir)
+
+
+def tokenizer_spec_data(tokenizer_dir: str | Path) -> dict[str, Any]:
+    from hamic.tokenization import tokenizer_spec_data as read
+
+    return read(tokenizer_dir)
 
 
 def tokenize_corpus(
@@ -189,7 +237,7 @@ def tokenize_corpus(
 
     tokenizer_file = Path(tokenizer_dir) / "tokenizer.json"
     tokenizer = Tokenizer.from_file(str(tokenizer_file))
-    from hamic.tokenization import prepare_text
+    prepare = _preparer(tokenizer_dir)
 
     vocab_size = int(tokenizer.get_vocab_size())
     dtype = _dtype_for(vocab_size)
@@ -200,10 +248,8 @@ def tokenize_corpus(
     splits: dict[str, Any] = {}
     for split in SPLITS:
         sink = _ShardSink(out / split, split, dtype, shard_tokens)
-        for batch in _batched(_split_documents(corpus, source_manifest, split), batch_size):
-            encodings = tokenizer.encode_batch(
-                [prepare_text(t) for t, _ in batch], add_special_tokens=False
-            )
+        batches = _batched(_split_documents(corpus, source_manifest, split), batch_size)
+        for encodings, batch in _encoded_batches(tokenizer, batches, prepare):
             for encoding, (_, source_id) in zip(encodings, batch, strict=True):
                 sink.add(encoding.ids, source_index[source_id])
         sink.flush()
@@ -229,7 +275,10 @@ def tokenize_corpus(
             "name": tokenizer_name,
             "vocab_size": vocab_size,
             "sha256": file_sha256(tokenizer_file),
-            "text_preparation": _text_preparation(),
+            "text_preparation": _text_preparation(
+                prepare is not None,
+                int(tokenizer_spec_data(tokenizer_dir).get("text_version", 1)),
+            ),
         },
         "source_corpus": {
             "corpus_version": source_manifest.get("corpus_version"),
@@ -279,7 +328,7 @@ def tokenize_samples(
 
     tokenizer_file = Path(tokenizer_dir) / TOKENIZER_NAME
     tokenizer = Tokenizer.from_file(str(tokenizer_file))
-    from hamic.tokenization import prepare_text
+    prepare = _preparer(tokenizer_dir)
 
     vocab_size = int(tokenizer.get_vocab_size())
     dtype = _dtype_for(vocab_size)
@@ -298,10 +347,9 @@ def tokenize_samples(
             for entry in manifest["files"]
             for document in read_jsonl(root / entry["path"])
         )
-        for batch in _batched(documents, batch_size):
-            encodings = tokenizer.encode_batch(
-                [prepare_text(text) for text, _ in batch], add_special_tokens=False
-            )
+        for encodings, batch in _encoded_batches(
+            tokenizer, _batched(documents, batch_size), prepare
+        ):
             for encoding, (_, source_id) in zip(encodings, batch, strict=True):
                 sink.add(encoding.ids, source_index[source_id])
         sink.flush()
@@ -323,7 +371,10 @@ def tokenize_samples(
             "name": tokenizer_name,
             "vocab_size": vocab_size,
             "sha256": file_sha256(tokenizer_file),
-            "text_preparation": _text_preparation(),
+            "text_preparation": _text_preparation(
+                prepare is not None,
+                int(tokenizer_spec_data(tokenizer_dir).get("text_version", 1)),
+            ),
         },
         "source_corpus": {
             "corpus_version": "decoded-samples",

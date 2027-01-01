@@ -89,7 +89,7 @@ mypy_path = "src"
 packages = ["hamic"]
 
 [[tool.mypy.overrides]]
-module = ["datasketch.*", "datasets.*", "pyvi.*"]
+module = ["datasketch.*", "datasets.*", "pyvi.*", "underthesea.*", "py_vncorenlp.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

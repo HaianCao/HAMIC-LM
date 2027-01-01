@@ -29,8 +29,10 @@ _LATIN = "A-Za-zÀ-ÖØ-öø-ɏɐ-ʯᴀ-ᴫḀ-ỿ"
 
 
 @functools.cache
-def _folder() -> tuple[re.Pattern[str], dict[str, str]]:
-    mapping = {str(k): str(v) for k, v in load_resource(RESOURCE).data["latin_context"].items()}
+def _folder(version: int = 2) -> tuple[re.Pattern[str], dict[str, str]]:
+    data = load_resource(RESOURCE).data
+    blocks = ["latin_context"] + (["latin_context_v3"] if version >= 3 else [])
+    mapping = {str(k): str(v) for b in blocks for k, v in data[b].items()}
     if any(len(k) != 1 or len(v) != 1 for k, v in mapping.items()):
         raise ValueError(f"{RESOURCE}: latin_context must map one character to one")
     chars = re.escape("".join(mapping))
@@ -38,12 +40,13 @@ def _folder() -> tuple[re.Pattern[str], dict[str, str]]:
     return pattern, mapping
 
 
-def fold_lookalikes(text: str) -> str:
+def fold_lookalikes(text: str, version: int = 2) -> str:
     """Return ``text`` with look-alikes next to Latin letters replaced (length preserved).
 
     Two passes, so a pair of look-alikes ("кн" in "кнông") is folded completely.
+    ``version`` 2 is the table T1b was trained with; 3 adds ``latin_context_v3`` (ViSyl).
     """
-    pattern, mapping = _folder()
+    pattern, mapping = _folder(version)
 
     def replace(match: re.Match[str]) -> str:
         return mapping[match.group()]

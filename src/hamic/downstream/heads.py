@@ -1,8 +1,9 @@
 """Task heads that Transformers does not ship (parser, nested-NER tagger, aspect classifier).
 
-All wrap a ModernBERT task model built by
-:func:`hamic.modeling.variants.load_with_variants`, so encoder weights (and HAMIC variants)
-load exactly as for the stock heads.
+All wrap a Transformers task model built by
+:func:`hamic.modeling.variants.load_with_variants` (a HAMIC ModernBERT with its variants, or
+any other encoder such as PhoBERT), so encoder weights load exactly as for the stock
+heads.
 
 * :class:`BiaffineParser` (Dozat & Manning, 2017): every word, represented by its first
   sub-token, scores every other word and the root (position 0, ``<s>``) as its head with a
@@ -66,7 +67,7 @@ class BiaffineParser(nn.Module):
         dropout: float = 0.33,
     ) -> None:
         super().__init__()
-        self.encoder = base.model
+        self.encoder = base.base_model  # ``model`` (ModernBERT), ``roberta`` (PhoBERT)...
         self.config = base.config
         hidden = int(base.config.hidden_size)
         self.num_relations = num_relations

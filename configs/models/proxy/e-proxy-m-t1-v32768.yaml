@@ -1,0 +1,14 @@
+# Tokenizer ablation A4/A5: e-proxy-m-t1 with a 32768 vocabulary (same non-embedding shape).
+# Proxy preset (experiment config, not a release name). Encoder modern profile
+# (ModernBERT: RoPE, GeGLU, pre-LN); GeGLU width 1344 matches the reference FFN parameters.
+name: HAMIC-E-proxy-m-t1-v32768
+architecture: modernbert
+label_parameters: 5.4e7
+label_tolerance: 0.1
+num_layers: 12
+hidden_size: 512
+num_heads: 8
+intermediate_size: 1344
+vocab_size: 32768
+max_position_embeddings: 1024
+rope_theta: 160000.0

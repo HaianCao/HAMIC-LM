@@ -41,8 +41,10 @@ def branch_config(
         raise ValueError("the trunk must fix warmup_steps, so the branch shares its warmup")
     per_step = config.tokens_per_step
     step = math.ceil(at_tokens / per_step)
-    if not config.warmup <= step < config.total_steps:
+    if not config.warmup <= step <= config.total_steps:
         raise ValueError(f"milestone step {step} is not inside the trunk's constant phase")
+    if config.lr_schedule != "constant" and step == config.total_steps:
+        raise ValueError("only a constant-rate trunk can be branched at its last step")
     decay = math.ceil(decay_share * at_tokens / per_step)
     branch = {k: v for k, v in trunk.items() if k not in _TRUNK_ONLY}
     branch.update(

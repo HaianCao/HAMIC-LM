@@ -1,0 +1,16 @@
+# ViSyl: the HAMIC v2 tokenizer (1/1/2027; docs/plans/hamic-v2-plan.md).
+# Byte-level BPE on syllable-separated Vietnamese text: T1b's pipeline (look-alike folding,
+# NFKC, prefix space and virtual spaces, digit rules, required emoji/symbols) with:
+# - 32,768 entries (T1b: 20,544), the size fixed for v2 (the v1 ablation: 32K > 20K by 0.5
+#   points over two pretraining seeds);
+# - text_version 2: an extended look-alike table (khôɳց, ɾồi, ทgười; 0.037% of words in
+#   the held-out sample) and one tone-mark position for open oa/oe/uy (hoá -> hóa; 9% of
+#   those syllables used the old position). Both keep the character count, so offsets hold.
+# Trained on the same mixed-genre sample as T1b (data/work/t1b-tokenizer-sample).
+name: visyl-32768
+vocab_size: 32768
+min_frequency: 2
+model_max_length: 2048
+required_count: 50000
+text_version: 2
+digits: single   # one token per digit (2|0|2|7): every number uses the same digit tokens
