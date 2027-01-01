@@ -165,6 +165,7 @@ def save_training_state(
     scheduler: Any | None,
     cursor: DataCursor,
     max_shard_mib: float = DEFAULT_MAX_SHARD_MIB,
+    scaler: Any | None = None,
 ) -> Path:
     """Write the complete training state into ``directory`` (which must not exist).
 
@@ -176,6 +177,7 @@ def save_training_state(
         cursor: Data position.
         max_shard_mib: Upper bound for one weights or optimizer shard. A tensor larger
             than the bound gets a shard of its own.
+        scaler: float16 loss scaler, if one is active (its scale and growth tracker).
     """
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=False)
@@ -192,6 +194,7 @@ def save_training_state(
             "param_groups": optimizer.state_dict()["param_groups"],
             "scheduler": scheduler.state_dict() if scheduler is not None else None,
             "rng": capture_rng(),
+            "scaler": scaler.state_dict() if scaler is not None else None,
         },
         root / TRAINER_META_NAME,
     )
@@ -234,6 +237,7 @@ def load_training_state(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer,
     scheduler: Any | None,
+    scaler: Any | None = None,
 ) -> DataCursor:
     """Restore state written by :func:`save_training_state` and return the data cursor.
 
@@ -251,5 +255,7 @@ def load_training_state(
         if meta["scheduler"] is None:
             raise ValueError("Checkpoint has no scheduler state but a scheduler was given")
         scheduler.load_state_dict(meta["scheduler"])
+    if scaler is not None and scaler.is_enabled() and meta.get("scaler"):
+        scaler.load_state_dict(meta["scaler"])
     restore_rng(meta["rng"])
     return DataCursor.from_dict(json.loads((root / CURSOR_NAME).read_text(encoding="utf-8")))

@@ -143,6 +143,26 @@ class CheckpointResolver:
         verify_local(target)
         return target
 
+    def restore_step(self, step: int, destination: str | Path) -> RemoteCheckpoint:
+        """Download the committed checkpoint of ``step`` (a decay branch's start).
+
+        Raises:
+            CheckpointError: If the run has no committed checkpoint at ``step``.
+        """
+        for candidate in self.committed():
+            if candidate.step == step:
+                final = Path(destination)
+                if final.exists():
+                    raise FileExistsError(f"Restore destination already exists: {final}")
+                return self._stage(candidate, final)
+        raise CheckpointError(f"{self.run_prefix} has no committed checkpoint at step {step}")
+
+    def _stage(self, candidate: RemoteCheckpoint, final: Path) -> RemoteCheckpoint:
+        with tempfile.TemporaryDirectory(dir=final.parent) as staging:
+            staged = self.download(candidate, Path(staging) / "ckpt")
+            staged.rename(final)
+        return candidate
+
     def restore_latest(self, destination: str | Path) -> RemoteCheckpoint | None:
         """Download the newest checkpoint that verifies, falling back to older ones.
 

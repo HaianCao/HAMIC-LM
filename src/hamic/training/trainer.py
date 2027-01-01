@@ -13,7 +13,7 @@ import math
 import shutil
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from hamic.modeling.presets import Architecture, ModelPreset
 from hamic.provenance import code_revision, environment_fingerprint, json_sha256, utc_now
 from hamic.runtime.session import HOUR, SessionClock
 from hamic.training.attention import DocumentMask, document_ids
-from hamic.training.compat import check_strict_resume
+from hamic.training.compat import check_branch, check_strict_resume
 from hamic.training.config import PretrainConfig
 from hamic.training.data import PackedBatches
 from hamic.training.masking import (
@@ -50,6 +50,13 @@ from hamic.training.ngram_units import (
 )
 from hamic.training.objectives import CausalLM, MaskedLM, Objective
 from hamic.training.state import SAVED_STATE, load_training_state, save_training_state
+from hamic.training.syllable_units import (
+    SYLLABLE_RULES,
+    SyllableNgrams,
+    SyllableUnits,
+    mine_syllable_ngrams,
+    token_bytes,
+)
 
 __all__ = ["Pretrainer", "TrainResult"]
 
@@ -90,11 +97,12 @@ def lr_schedule(config: PretrainConfig) -> Callable[[int], float]:
 
     ``cosine``: linear warmup, then cosine from the peak to ``min_lr_ratio``.
     ``wsd``: linear warmup, constant peak, then a linear decay to ``min_lr_ratio`` over the
-    last ``decay_ratio`` of the steps. The constant phase does not depend on the total, so a
-    run can be extended (or a decay branched off a checkpoint) without changing its past.
+    last ``decay_steps``. The constant phase does not depend on the total, so a run can be
+    extended (or a decay branched off a checkpoint) without changing its past.
+    ``constant``: linear warmup, then the peak to the end (a trunk for decay branches).
     """
-    total, warmup, floor = config.total_steps, config.warmup_steps, config.min_lr_ratio
-    decay_start = max(warmup, total - max(1, round(total * config.decay_ratio)))
+    total, warmup, floor = config.total_steps, config.warmup, config.min_lr_ratio
+    decay_start = max(warmup, total - config.decay_steps)
 
     def cosine(step: int) -> float:
         if step < warmup:
@@ -110,7 +118,10 @@ def lr_schedule(config: PretrainConfig) -> Callable[[int], float]:
         progress = min(1.0, (step - decay_start + 1) / max(1, total - decay_start))
         return 1.0 - (1.0 - floor) * progress
 
-    return wsd if config.lr_schedule == "wsd" else cosine
+    def constant(step: int) -> float:
+        return (step + 1) / warmup if step < warmup else 1.0
+
+    return {"wsd": wsd, "constant": constant}.get(config.lr_schedule, cosine)
 
 
 class Pretrainer:
@@ -142,6 +153,7 @@ class Pretrainer:
         )
         self.log = log or (lambda record: print(json.dumps(record), flush=True))
         self.run_prefix = f"runs/{config.run_id}"
+        self._amp_dtype = torch.float16 if config.precision == "fp16" else torch.bfloat16
         self.preset = ModelPreset.from_yaml(config.model_preset)
         self.corpus = TokenizedCorpus(config.tokenized, verify=True)
         if self.preset.vocab_size != self.corpus.vocab_size:
@@ -224,6 +236,13 @@ class Pretrainer:
                 keep=self.config.pmi_unit_share,
                 max_length=self.config.pmi_max_unit_length,
             )
+        elif self.config.masking == "pmi_syllable":
+            units = SyllableUnits(
+                self._syllable_ngrams(),
+                token_bytes(self.corpus.tokenizer_file()),
+                special,
+                keep=self.config.pmi_unit_share,
+            )
         elif self.config.masking == "pmi_ngram":
             units = NgramUnits(
                 self._pmi_ngrams(),
@@ -280,6 +299,51 @@ class Pretrainer:
         )
         tables.save(cache)
         return tables
+
+    def _syllable_ngrams(self) -> SyllableNgrams:
+        """Syllable n-grams mined from decoded train text, cached by every material input.
+
+        The source defaults to this run's corpus; ``pmi_source`` points every arm of a
+        tokenizer comparison at one corpus, so they share one table.
+        """
+        cfg = self.config
+        source = TokenizedCorpus(cfg.pmi_source) if cfg.pmi_source else self.corpus
+        mining = {
+            "max_n": cfg.pmi_max_ngram,
+            "max_tokens": cfg.pmi_max_tokens,
+            "min_count": cfg.pmi_min_count,
+            "min_doc_count": cfg.pmi_min_doc_count,
+            "min_pmi": cfg.pmi_min_pmi,
+            "max_units": cfg.pmi_max_pairs,
+            "discount_k": cfg.pmi_discount_k,
+            "max_extension_share": cfg.pmi_max_extension_share,
+            "syllables": SYLLABLE_RULES,
+        }
+        digest = json_sha256(
+            {
+                "source_corpus": source.manifest["source_corpus"],
+                "tokenizer": source.manifest["tokenizer"],
+                "mining": mining,
+            }
+        )[:16]
+        cache = self.workdir / f"pmi-syllables-{digest}.json"
+        if cache.is_file():
+            return SyllableNgrams.load(cache)
+        table = mine_syllable_ngrams(
+            source.documents("train"),
+            token_bytes(source.tokenizer_file()),
+            special_ids=range(len(self.preset.special_tokens.ordered)),
+            max_n=cfg.pmi_max_ngram,
+            max_tokens=cfg.pmi_max_tokens,
+            min_count=cfg.pmi_min_count,
+            min_doc_count=cfg.pmi_min_doc_count,
+            min_pmi=cfg.pmi_min_pmi,
+            max_units=cfg.pmi_max_pairs,
+            discount_k=cfg.pmi_discount_k,
+            max_extension_share=cfg.pmi_max_extension_share,
+        )
+        table.save(cache)
+        return table
 
     def _pmi_pairs(self) -> np.ndarray[Any, Any]:
         """Collocations mined from train tokens and cached by every material input."""
@@ -395,6 +459,12 @@ class Pretrainer:
         objective = self._objective()
         eval_objective = self._eval_objective()
 
+        # float16 needs dynamic loss scaling (small gradients underflow); a step whose
+        # gradients overflow is skipped and the scale lowered. Disabled, the scaler passes
+        # through, so bf16/fp32 steps are unchanged. Its state is checkpointed.
+        scaler = torch.amp.GradScaler(
+            "cuda", enabled=cfg.precision == "fp16" and self.device.type == "cuda"
+        )
         restore_dir = self.workdir / "restore"
         shutil.rmtree(restore_dir, ignore_errors=True)
         restored = CheckpointResolver(self.store, self.run_prefix).restore_latest(restore_dir)
@@ -403,8 +473,23 @@ class Pretrainer:
         step = 0
         if restored is not None:
             warnings = check_strict_resume(restored.metadata, self._metadata(0, 0, None))
-            cursor = load_training_state(restore_dir, model, optimizer, scheduler)
+            cursor = load_training_state(restore_dir, model, optimizer, scheduler, scaler)
             step = restored.step
+            shutil.rmtree(restore_dir, ignore_errors=True)
+        elif cfg.init_from_run is not None:
+            assert cfg.init_from_step is not None
+            trunk = CheckpointResolver(self.store, f"runs/{cfg.init_from_run}")
+            restored = trunk.restore_step(cfg.init_from_step, restore_dir)
+            warnings = check_branch(restored.metadata, self._metadata(0, 0, None))
+            self._check_branch_schedule(restored.metadata, restored.step)
+            cursor = load_training_state(restore_dir, model, optimizer, scheduler, scaler)
+            step = restored.step
+            # The optimizer holds the trunk's rate for the next step; use the branch's, or
+            # the decay would start one step late.
+            rate = lr_schedule(cfg)(step)
+            for group, base in zip(optimizer.param_groups, scheduler.base_lrs, strict=True):
+                group["lr"] = base * rate
+            scheduler._last_lr = [group["lr"] for group in optimizer.param_groups]
             shutil.rmtree(restore_dir, ignore_errors=True)
         else:
             torch.manual_seed(cfg.seed)
@@ -425,7 +510,8 @@ class Pretrainer:
         )
         bos_id = ordered.index(special.bos)
         eval_batches = self._eval_batches(bos_id, ordered.index(special.eos))
-        autocast = cfg.precision == "bf16" and self.device.type == "cuda"
+        autocast = cfg.precision in {"bf16", "fp16"} and self.device.type == "cuda"
+        milestones = sorted(t for t in cfg.checkpoint_at_tokens if t > step * cfg.tokens_per_step)
         publisher = CheckpointPublisher(self.store, self.run_prefix)
         result = TrainResult(
             "completed",
@@ -455,12 +541,14 @@ class Pretrainer:
                     document_mask,
                     pin,
                 )
-                with torch.autocast(self.device.type, torch.bfloat16, enabled=autocast):
+                with torch.autocast(self.device.type, self._amp_dtype, enabled=autocast):
                     loss = train_model(**inputs).loss / cfg.grad_accum_steps
-                loss.backward()
+                scaler.scale(loss).backward()
                 loss_sum += loss.detach()
+            scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            optimizer.step()
+            scaler.step(optimizer)
+            scaler.update()
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             step += 1
@@ -477,9 +565,17 @@ class Pretrainer:
 
             finished = step >= cfg.total_steps
             interrupted = stop_after_steps is not None and session_steps >= stop_after_steps
-            due = (cfg.checkpoint_every_steps and step % cfg.checkpoint_every_steps == 0) or (
-                cfg.checkpoint_every_minutes
-                and time.monotonic() - last_checkpoint_time >= cfg.checkpoint_every_minutes * 60
+            milestone = bool(milestones) and step * cfg.tokens_per_step >= milestones[0]
+            while milestones and step * cfg.tokens_per_step >= milestones[0]:
+                milestones.pop(0)
+            due = (
+                milestone
+                or (cfg.checkpoint_every_steps and step % cfg.checkpoint_every_steps == 0)
+                or (
+                    cfg.checkpoint_every_minutes
+                    and time.monotonic() - last_checkpoint_time
+                    >= cfg.checkpoint_every_minutes * 60
+                )
             )
             pause = self.clock.should_stop()
             evaluate = bool(cfg.eval_every_steps and step % cfg.eval_every_steps == 0) or (
@@ -505,7 +601,9 @@ class Pretrainer:
                 result.status = "interrupted"
                 break
             if (finished or due or pause) and step != last_checkpoint_step:
-                self._checkpoint(model, optimizer, scheduler, data, step, restored, publisher)
+                self._checkpoint(
+                    model, optimizer, scheduler, scaler, data, step, restored, publisher
+                )
                 result.published_steps.append(step)
                 last_checkpoint_step, last_checkpoint_time = step, time.monotonic()
                 window = (time.perf_counter(), data.consumed_tokens)
@@ -524,6 +622,23 @@ class Pretrainer:
         return result
 
     # -- helpers ---------------------------------------------------------------------------
+
+    def _check_branch_schedule(self, trunk_metadata: dict[str, Any], step: int) -> None:
+        """A branch must share the trunk's warmup and start where the trunk is at its peak."""
+        cfg = self.config
+        names = {f.name for f in fields(PretrainConfig)}
+        trunk = PretrainConfig.from_mapping(
+            {k: v for k, v in trunk_metadata["config"].items() if k in names}
+        )
+        if trunk.warmup != cfg.warmup:
+            raise ValueError(
+                f"branch warmup {cfg.warmup} != trunk warmup {trunk.warmup}; set warmup_steps"
+            )
+        if lr_schedule(trunk)(step - 1) != 1.0:
+            raise ValueError(f"trunk is not at its peak learning rate at step {step}")
+        decay_start = max(cfg.warmup, cfg.total_steps - cfg.decay_steps)
+        if cfg.lr_schedule == "wsd" and decay_start < step:
+            raise ValueError(f"branch decay starts at step {decay_start}, before step {step}")
 
     def _to_device(
         self,
@@ -609,7 +724,7 @@ class Pretrainer:
             inputs = self._to_device(
                 objective(batch, _EVAL_SEED_OFFSET + index), batch, bos_id, document_mask, False
             )
-            with torch.autocast(self.device.type, torch.bfloat16, enabled=autocast):
+            with torch.autocast(self.device.type, self._amp_dtype, enabled=autocast):
                 loss = float(model(**inputs).loss)
             total += loss
             if self._byte_lengths is not None:
@@ -628,6 +743,7 @@ class Pretrainer:
         model: torch.nn.Module,
         optimizer: torch.optim.Optimizer,
         scheduler: Any,
+        scaler: torch.amp.GradScaler,
         data: PackedBatches,
         step: int,
         restored: Any,
@@ -637,7 +753,13 @@ class Pretrainer:
         local = self.workdir / f"step-{step:09d}"
         shutil.rmtree(local, ignore_errors=True)
         save_training_state(
-            local, model, optimizer, scheduler, data.cursor(), self.config.max_shard_mib
+            local,
+            model,
+            optimizer,
+            scheduler,
+            data.cursor(),
+            self.config.max_shard_mib,
+            scaler=scaler if scaler.is_enabled() else None,
         )
         with (local / "metrics.jsonl").open("w", encoding="utf-8") as stream:
             for record in self._pending_metrics:

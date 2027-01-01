@@ -700,10 +700,21 @@ def run_task(
             )
 
         def scores(model: Any, role: str) -> dict[str, float]:
+            from hamic.downstream.words import expand_word_tags
+
             predicted = _predict_tags(model, enc[role], data.labels, pad, cfg)
-            gold = [
-                row["tags"][: len(p)] for row, p in zip(data.splits[role], predicted, strict=True)
-            ]
+            rows = data.splits[role]
+            if rows and "syllable_tags" in rows[0]:
+                # Word rows of a syllable-tagged task: score on the original syllable gold.
+                predicted = [
+                    expand_word_tags(p, row["word_sizes"])
+                    for row, p in zip(rows, predicted, strict=True)
+                ]
+                gold = [
+                    row["syllable_tags"][: len(p)] for row, p in zip(rows, predicted, strict=True)
+                ]
+            else:
+                gold = [row["tags"][: len(p)] for row, p in zip(rows, predicted, strict=True)]
             scores = {
                 "entity_f1": entity_f1(predicted, gold),
                 "weighted_f1": token_weighted_f1(predicted, gold),

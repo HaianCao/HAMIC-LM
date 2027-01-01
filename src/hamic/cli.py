@@ -417,6 +417,29 @@ def _cmd_drill(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_branch(args: argparse.Namespace) -> int:
+    from hamic.training.branch import branch_config
+
+    trunk = yaml.safe_load(Path(args.trunk).read_text(encoding="utf-8"))
+    run_id = args.run_id or f"{trunk['run_id']}-d{args.at_tokens / 1e9:g}b"
+    config = branch_config(trunk, args.at_tokens, args.decay_share, run_id)
+    header = (
+        f"# Decay branch of {trunk['run_id']} at {args.at_tokens:.3g} tokens "
+        f"(step {config['init_from_step']}), decay {args.decay_share:g} of the milestone.\n"
+        "# Written by `hamic branch`.\n"
+    )
+    Path(args.out).write_text(
+        header + yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    )
+    _print_json(
+        {
+            "out": args.out,
+            **{k: config[k] for k in ("run_id", "init_from_step", "total_tokens", "decay_tokens")},
+        }
+    )
+    return 0
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     from hamic.training import PretrainConfig, Pretrainer
 
@@ -639,6 +662,18 @@ def _parser() -> argparse.ArgumentParser:
     train.add_argument("--workdir", required=True, help="local scratch directory")
     train.add_argument("--stop-after-steps", type=int, help="drill: stop without a checkpoint")
     train.set_defaults(func=_cmd_train)
+
+    branch = sub.add_parser(
+        "branch", help="write the config of a decay branch cut from a trunk checkpoint"
+    )
+    branch.add_argument("--trunk", required=True, help="trunk pretraining config YAML")
+    branch.add_argument("--at-tokens", type=float, required=True, help="milestone, e.g. 1e9")
+    branch.add_argument(
+        "--decay-share", type=float, default=0.2, help="decay length / milestone tokens"
+    )
+    branch.add_argument("--run-id", help="default: <trunk run id>-d<milestone>")
+    branch.add_argument("--out", required=True, help="branch config YAML to write")
+    branch.set_defaults(func=_cmd_branch)
 
     drill = sub.add_parser("drill", help="checkpoint/strict-resume recovery drill")
     drill.add_argument("--store", required=True, help="local:<dir> or hf:<namespace/repo>")
